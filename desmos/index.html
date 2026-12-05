@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#0b1018" />
+    <link rel="stylesheet" href="/style.css" />
+    <title>Desmos DSL Sandbox</title>
+  </head>
+  <body>
+    <main class="app-shell">
+      <header class="page-header">
+        <a class="brand-mark" href="/" aria-label="Desmos sandbox home">D<span>.</span></a>
+        <div class="heading-copy">
+          <div class="heading-line">
+            <p class="eyebrow">LOCAL RENDER LAB</p>
+            <span class="local-badge"><span></span> PRIVATE · LOCALHOST</span>
+          </div>
+          <h1>Desmos <span>DSL</span> Playground</h1>
+          <p class="intro">Explore your custom syntax against the real calculator. Edit an example, render it, then read the calculator state back.</p>
+        </div>
+        <span id="api-state" class="api-state"><span class="state-dot"></span>Checking local key…</span>
+      </header>
+
+      <section class="preview-panel" aria-label="Rendered calculator">
+        <div class="preview-toolbar">
+          <div class="preview-title">
+            <span class="live-indicator"></span>
+            <div>
+              <p class="eyebrow">OUTPUT</p>
+              <h2>Live calculator</h2>
+            </div>
+          </div>
+          <div class="preview-actions">
+            <span id="render-summary" class="render-summary">Waiting for a render</span>
+            <button id="fullscreen" class="icon-button" type="button" aria-label="Expand calculator" title="Expand calculator">⛶</button>
+          </div>
+        </div>
+        <div id="calculator" class="calculator" aria-label="Desmos calculator preview">
+          <div class="empty-preview">
+            <span class="empty-icon">ƒx</span>
+            <strong>Your graph will appear here</strong>
+            <span>Choose an example and select <b>Render graph</b>.</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="workbench" aria-label="DSL editor and results">
+        <div class="editor-panel">
+          <div class="panel-heading">
+            <div>
+              <p class="eyebrow">SOURCE</p>
+              <h2>Build a graph</h2>
+            </div>
+            <span id="source-status" class="source-status">Example loaded</span>
+          </div>
+          <div class="editor-toolbar">
+            <label class="select-field">
+              <span>Renderer</span>
+              <select id="mode" aria-label="Renderer">
+                <option value="2d">Desmos 2D</option>
+                <option value="3d">Desmos 3D · experimental</option>
+              </select>
+            </label>
+            <label class="select-field example-field">
+              <span>Example</span>
+              <select id="example" aria-label="Example"></select>
+            </label>
+            <button id="reset" class="text-button" type="button">Restore</button>
+          </div>
+
+          <div class="source-heading">
+            <label class="source-label" for="source"><span class="file-dot"></span> graph.dsl</label>
+            <span id="source-metrics">0 lines · 0 chars</span>
+          </div>
+          <textarea id="source" spellcheck="false" aria-label="Desmos DSL source" autocapitalize="off" autocomplete="off"></textarea>
+          <div class="editor-footer">
+            <p class="editor-hint">Tip: <kbd>Ctrl</kbd> + <kbd>Enter</kbd> renders. Syntax errors are checked before the API is called.</p>
+            <div class="editor-actions">
+              <button id="check" class="secondary-button" type="button">Check syntax</button>
+              <button id="render" class="primary-button" type="button"><span>▶</span> Render graph</button>
+            </div>
+          </div>
+        </div>
+
+        <aside class="results-panel">
+          <div class="panel-heading results-heading">
+            <div>
+              <p class="eyebrow">INSPECT</p>
+              <h2>Render details</h2>
+            </div>
+            <span id="status" class="status-chip">Ready</span>
+          </div>
+          <div id="diagnostic-banner" class="diagnostic-banner" data-state="neutral" aria-live="polite">
+            <span class="diagnostic-mark">i</span>
+            <span id="diagnostics">Choose an example and render it to see diagnostics.</span>
+          </div>
+          <div class="result-tabs" role="tablist" aria-label="Calculator output">
+            <button class="result-tab is-active" id="compiled-tab" type="button" role="tab" aria-selected="true" data-panel="compiled-panel">Compiled</button>
+            <button class="result-tab" id="state-tab" type="button" role="tab" aria-selected="false" data-panel="state-panel">Calculator state</button>
+            <button class="result-tab" id="audit-tab" type="button" role="tab" aria-selected="false" data-panel="audit-panel">State audit</button>
+          </div>
+          <section id="compiled-panel" class="result-content is-active" role="tabpanel" aria-labelledby="compiled-tab">
+            <div class="result-content-heading">
+              <span id="compiled-label">DSL → API state</span>
+              <button class="copy-button" type="button" data-copy="compiled" disabled>Copy JSON</button>
+            </div>
+            <pre id="compiled" class="output-box">Compiled expression state will appear here.</pre>
+          </section>
+          <section id="state-panel" class="result-content" role="tabpanel" aria-labelledby="state-tab" hidden>
+            <div class="result-content-heading">
+              <span>Read back from Desmos</span>
+              <div class="state-actions">
+                <button id="read-state" class="copy-button" type="button" disabled>Refresh state</button>
+                <button id="copy-state" class="copy-button" type="button" disabled>Copy JSON</button>
+                <button id="download-state" class="copy-button" type="button" disabled>Download</button>
+              </div>
+            </div>
+            <p class="state-explainer">This is the calculator's actual <code>getState()</code> response after rendering, not the compiler's input.</p>
+            <pre id="actual-state" class="output-box">Render a graph, then read back the calculator state.</pre>
+          </section>
+          <section id="audit-panel" class="result-content" role="tabpanel" aria-labelledby="audit-tab" hidden>
+            <div class="result-content-heading">
+              <span>Compiled output vs. Desmos read-back</span>
+            </div>
+            <p id="audit-summary" class="audit-summary">Render a graph to compare its compiled expressions with calculator state.</p>
+            <p class="state-explainer">This checks persisted expression IDs, content, known fields, table columns, settings, and viewport bounds. Desmos state does not expose a complete math-error analysis; API warnings are shown separately.</p>
+            <ul id="audit-findings" class="audit-findings"></ul>
+          </section>
+        </aside>
+      </section>
+
+      <footer>
+        <span>Local sandbox only</span><span class="footer-divider">·</span><span>API key stays on this server</span><span class="footer-divider">·</span><span>3D syntax is experimental</span>
+      </footer>
+    </main>
+    <script type="module" src="/main.js"></script>
+  </body>
+</html>

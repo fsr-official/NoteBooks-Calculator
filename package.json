@@ -1,0 +1,23 @@
+{
+  "name": "notebooks-graphing-calculator",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "build:wasm": "node scripts/build-wasm.mjs",
+    "dev": "npm run build:wasm && vite --host 127.0.0.1",
+    "dev:lan": "npm run build:wasm && node scripts/dev-lan.mjs",
+    "build": "npm run build:wasm && tsc --noEmit && vite build",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:rust": "cargo test --manifest-path engine/Cargo.toml"
+  },
+  "dependencies": {
+    "mathlive": "0.111.4"
+  },
+  "devDependencies": {
+    "typescript": "7.0.2",
+    "vite": "8.4.1",
+    "vitest": "5.1.2"
+  }
+}
