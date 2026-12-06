@@ -2,3 +2,4 @@ node_modules/
 dist/
 engine/target/
 public/engine.wasm
+src/engine.wasm

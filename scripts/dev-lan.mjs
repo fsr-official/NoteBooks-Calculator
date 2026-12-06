@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { networkInterfaces } from "node:os";
 
-function isPrivateIPv4(address) {
+function isLanIPv4(address) {
   const octets = address.split(".").map(Number);
   if (
     octets.length !== 4 ||
@@ -13,13 +13,14 @@ function isPrivateIPv4(address) {
   return (
     first === 10 ||
     (first === 172 && second >= 16 && second <= 31) ||
-    (first === 192 && second === 168)
+    (first === 192 && second === 168) ||
+    (first === 100 && second >= 64 && second <= 127)
   );
 }
 
 const requestedHost = process.env.LAN_HOST;
-if (requestedHost && !isPrivateIPv4(requestedHost)) {
-  console.error("LAN_HOST must be an RFC1918 private IPv4 address.");
+if (requestedHost && !isLanIPv4(requestedHost)) {
+  console.error("LAN_HOST must be an RFC1918 or shared-overlay IPv4 address.");
   process.exit(1);
 }
 
@@ -31,11 +32,11 @@ const lanHost =
       (network) =>
         (network.family === "IPv4" || network.family === 4) &&
         !network.internal &&
-        isPrivateIPv4(network.address),
+        isLanIPv4(network.address),
     )?.address;
 
 if (!lanHost) {
-  console.error("No private IPv4 interface found. Set LAN_HOST to an RFC1918 private address.");
+  console.error("No LAN IPv4 interface found. Set LAN_HOST to an RFC1918 or shared-overlay address.");
   process.exit(1);
 }
 

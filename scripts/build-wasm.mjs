@@ -7,6 +7,7 @@ import { spawnSync } from "node:child_process";
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const localCargo = join(homedir(), ".cargo", "bin", "cargo");
 const cargo = process.env.CARGO ?? (existsSync(localCargo) ? localCargo : "cargo");
+const targetDir = resolve(root, process.env.CARGO_TARGET_DIR ?? "engine/target");
 const result = spawnSync(
   cargo,
   [
@@ -28,14 +29,12 @@ if (result.status !== 0) {
 }
 
 const wasmPath = join(
-  root,
-  "engine",
-  "target",
+  targetDir,
   "wasm32-unknown-unknown",
   "release",
   "graphing_calculator_engine.wasm",
 );
-const publicDir = join(root, "public");
-mkdirSync(publicDir, { recursive: true });
-copyFileSync(wasmPath, join(publicDir, "engine.wasm"));
-console.log("Built public/engine.wasm");
+const sourceDir = join(root, "src");
+mkdirSync(sourceDir, { recursive: true });
+copyFileSync(wasmPath, join(sourceDir, "engine.wasm"));
+console.log("Built src/engine.wasm");

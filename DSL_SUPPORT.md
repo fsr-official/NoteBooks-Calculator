@@ -1,0 +1,221 @@
+# Desmos 2D DSL support
+
+This is the feature inventory and implementation tracker for the standalone
+calculator's `desmos` input. The calculator is a native 2D renderer: it does
+not load or call the Desmos API.
+
+The DSL language reference is `NoteBooks-Developers/src/desmos-dsl/DESMOS-2D.md`.
+The reference TypeScript compiler is
+`NoteBooks-Framework/src/lib/desmos-2d.ts`; neither is changed by this
+prototype. This matrix separates syntax accepted by that compiler from
+features that the Rust/WASM compiler and canvas actually implement.
+
+## Status key
+
+- **Rendered** — parsed, evaluated, and visibly applied by this calculator.
+- **Parsed only** — the Rust DSL compiler can produce the DSL graph state, but
+  the native renderer does not yet implement the behavior.
+- **Rejected** — the syntax is explicitly unsupported by the 2D DSL compiler.
+- **Not implemented** — documented as reserved, planned, or deferred.
+- **Out of scope** — belongs to the separate `desmos3d` language or needs
+  functionality not yet present in the 2D renderer.
+
+Unsupported native features must continue to produce diagnostics; they must
+not be silently ignored or displayed as if they worked.
+
+## Native 3D mode
+
+The standalone calculator now has a separate Three.js renderer, selected with
+the **3D** control. This is a native extension of the calculator DSL, not an
+implementation of the production `desmos3d` compiler or Desmos API:
+
+```text
+@bowl [xDomain=(-5,5), yDomain=(-5,5), color=#14748a]: z=(x^2+y^2)/10
+@trace [plane=xz, color=#c45a3d]: y=sin(x)
+```
+
+In 3D mode, `z=f(x,y)` creates a bounded surface. `xDomain`, `yDomain`, and
+optional `zDomain` use finite numeric `(min,max)` pairs; absent x/y domains use
+the current graph view. `zDomain` clips sampled surface values. A 2D curve,
+parametric path, point, vector, complex number, or table can set
+`plane=xy|xz|yz`; otherwise it uses the toolbar's selected plane. The X, Y,
+and Z toolbar controls independently enable base-10 logarithmic axes, which
+require positive domain minima and omit non-positive plotted coordinates.
+Surface sampling is capped at 128×128 points. Implicit 3D equations and
+inequality volumes are not supported.
+
+## Document syntax
+
+| Syntax | Meaning | 2D compiler | Native calculator |
+|---|---|---|---|
+| `@id` | Id matching `[A-Za-z0-9_]+`; numeric-looking ids are strings, `auto_` is reserved, duplicates are errors | Parsed and validated | Same |
+| `@id [key=value]: LaTeX` | Expression with metadata | Parsed | **Rendered** for supported explicit functions and rendered attributes below |
+| `@id:` followed by the next non-empty body line | Multiline expression body | Parsed | Same expression limits as above |
+| `LaTeX` without a header | Expression with generated `auto_N` id | Parsed | **Rendered** for supported explicit functions |
+| `// comment` | Whole-line comment | Parsed | Parsed |
+| whitespace followed by `// comment` | Trailing comment, outside quoted values | Parsed | Parsed |
+| Quoted values and nested `(...)`, `{...}` in attributes/directives | Keep separators inside values | Parsed | Parsed |
+| `[flag]`, `[flag=true]`, `[flag=false]` | Boolean attribute | Parsed | Only listed rendered attributes are applied |
+| `[use=name]` | Expand a previously declared preset | Parsed | Expanded; each result still needs native support |
+| Duplicate/reserved ids, unknown keys, invalid ranges/enums | Compile diagnostics | Validated | Same diagnostics |
+
+LaTeX is preserved verbatim by the DSL compiler. The native evaluator supports
+one-variable explicit functions of `x` or `y`: `y=f(x)` and plain `f(x)` draw
+horizontal curves; `x=f(y)` and plain `f(y)` draw vertical curves. With
+`parametricDomain`, a coordinate pair in `t` is sampled as a path; with
+`polarDomain`, a radius expression `r=f(\theta)` is converted to Cartesian
+points. Constants default to `y=f(x)`, while expressions involving both `x`
+and `y` are rejected until implicit plotting is implemented. Supported terms include `x`, `y`,
+`pi`, `tau`, `e`, parentheses, implicit multiplication, unary `+`/`-`,
+`+ - * / ^`, and the following functions:
+
+`sin`, `cos`, `tan`, `sec`, `csc`, `cot`, `asin`/`arcsin`, `acos`/`arccos`,
+`atan`/`arctan`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `exp`,
+`ln`, `log`/`log10`, `log2`, `sqrt`, `abs`, `floor`, `ceil`, `round`, `trunc`,
+and `sign`.
+
+Trigonometric functions use radians unless `%settings degreeMode=true` is set.
+Fractions, roots, and named functions in MathLive LaTeX form are supported
+where they lower to this evaluator grammar. Parametric and polar expressions
+can also depend on shared DSL definitions; `t` and `\theta` are reserved for
+their respective curve parameters. DSL graphs can define shared scalar
+variables (`a=1`) and slider variables (`a=1` with `slider=(min,max[,step])`);
+definitions may depend on earlier or later definitions, and dependent curves
+are resampled when a slider changes. Fixed points with constant coordinates,
+such as `P=(1,\frac{3}{2})`, are rendered. Dependent points, implicit
+equations, lists, inequalities, and piecewise conditions are not
+native-renderable yet; passing those lines through the general DSL compiler
+does not make them supported graphs. Standalone MathLive fields
+also create sliders for free variables, with a default value of `1` and bounds
+from `-10` to `10`; for example, `a\sin(x)` and `a\sin(fx)` expose `a` and `f`.
+
+The calculator also has native-only vector and complex-number extensions, not
+part of the production 2D DSL reference. `[vector]` and `[complex]` expressions
+take a coordinate pair and draw an arrow from the origin. A complex pair
+`(a,b)` represents `a+bi`. Add `matrix=(a,b,c,d)` to apply the row-major matrix
+`[[a,b],[c,d]]` to that column vector; the graph shows the source arrow faintly
+and dashed, and the transformed arrow in the expression color. Coordinates,
+matrix entries, and shared slider variables are evaluated by the Rust engine.
+
+## Expression attributes
+
+Aliases: `colour` → `color`, `drag` → `dragMode`, `inv` → `hidden`.
+`color=inv` also means hidden. Inline values override `%preset` values.
+
+| Attribute | Accepted values / result | 2D compiler | Native calculator |
+|---|---|---|---|
+| `color` / `colour` | `red`, `blue`, `green`, `purple`, `orange`, `black`, or `#rrggbb` | Parsed | **Rendered** |
+| `hidden` / `inv` | Boolean; hide the expression | Parsed | **Rendered** |
+| `lineWidth` | Positive number | Parsed | **Rendered** |
+| `lineStyle` | `solid`, `dashed`, `dotted` | Parsed | **Rendered** |
+| `lineOpacity` | Number from 0 to 1 | Parsed | **Rendered** |
+| `slider=(min,max[,step])` | LaTeX-string slider bounds | Parsed | **Rendered** for numeric scalar definitions; the optional step controls the native range input |
+| `drag` / `dragMode` | `none`, `x`, `y`, `xy`, `auto` | Parsed | Parsed only; draggable points not implemented |
+| `showLabel` | Boolean; defaults label to expression id | Parsed | **Rendered** for explicit, parametric, and polar curves and fixed points |
+| `label` | String | Parsed | **Rendered** as plain canvas text |
+| `labelSize` | String | Parsed | **Rendered** for positive numeric values as a text-scale factor; other values produce a warning |
+| `labelOrientation` | `default`, `above`, `below`, `left`, `right` | Parsed | **Rendered** for curve and point labels |
+| `pointStyle` | `point`, `open`, `cross`, `square`, `plus`, `triangle`, `diamond`, `star` | Parsed | **Rendered** for fixed points |
+| `pointSize` | Positive number | Parsed | **Rendered** as point diameter in CSS pixels |
+| `pointOpacity` | Number from 0 to 1 | Parsed | **Rendered** for fixed points |
+| `vector` | Boolean; coordinate pair becomes an origin-based arrow | Native-only extension | **Rendered** |
+| `complex` | Boolean; pair `(a,b)` represents `a+bi` and becomes an origin-based arrow | Native-only extension | **Rendered** |
+| `matrix` | Four entries `(a,b,c,d)` for row-major `[[a,b],[c,d]]`; applies to a vector or complex pair | Native-only extension | **Rendered** with source and result arrows |
+| `fill` | Boolean | Parsed | Parsed only; region/inequality rendering not implemented |
+| `fillOpacity` | Number from 0 to 1 | Parsed | Parsed only; region/inequality rendering not implemented |
+| `parametricDomain=(min,max)` | LaTeX-string domain; pair uses parameter `t` | Parsed | **Rendered** as a sampled path |
+| `polarDomain=(min,max)` | LaTeX-string angle domain; radius uses `r=f(\theta)` | Parsed | **Rendered** as a sampled path |
+| `plane` | `xy`, `xz`, or `yz`; selects the plane for a 2D plot in 3D mode | Parsed | **Rendered** in 3D; warns in 2D |
+| `xDomain`, `yDomain` | Finite numeric `(min,max)` bounds for `z=f(x,y)` | Parsed | **Rendered** for 3D surfaces |
+| `zDomain` | Finite numeric `(min,max)` clip range for a surface | Parsed | **Rendered** for 3D surfaces |
+| `secret` | Boolean | Parsed | Parsed only; no expression-list visibility model |
+| `use=name` | Previously declared `%preset` | Parsed | Expanded; individual values must be supported |
+| `domain=(min,max)` | Generic domain (not valid in 2D DSL) | **Rejected**; use `parametricDomain` or `polarDomain` | — |
+| `folder=name` | Folder reference | **Rejected** by the 2D compiler | — |
+
+Slider bounds and scalar definitions are evaluated by the native Rust engine.
+Bounds and initial values must be finite numeric expressions; a slider's
+initial value and any override must stay within its bounds. Cycles, undefined
+references, duplicate definitions, and slider attributes on non-definitions
+are errors rather than silently ignored values.
+
+## Block directives
+
+| Directive | Syntax and purpose | 2D compiler | Native calculator |
+|---|---|---|---|
+| `%preset` | `%preset name key=value ...`; reusable attributes declared before use; presets cannot use `use` or `folder` | Parsed | Expanded; unsupported values remain warnings |
+| `%view` | `%view x=(left,right) y=(bottom,top)`; finite numeric bounds with increasing ranges | Parsed and validated | **Rendered** as the initial viewport |
+| `%options` | Boolean calculator UI flags listed below | Parsed | Parsed only; unsupported flags are named in a warning because Desmos calculator UI options have no direct native equivalent |
+| `%settings` | Axis labels/arrows and degree-mode settings listed below | Parsed | **Rendered** for all documented 2D keys |
+| `%note` | `%note id: plain text` | Parsed to a text expression | **Rendered** as plain text in the DSL panel |
+| `%table` | `%table id`, followed by indented `col key=value ...` rows | Parsed to a table expression | **Rendered** as data and paired numeric x/y series |
+| `%folder` | Folder serialization | **Rejected** | — |
+| `%const` | Reserved compile-time constant substitution | **Rejected / not implemented** | — |
+| `%expect` | Runtime expectation assertions | **Rejected / deferred** | — |
+| `%verify` | Runtime verification mode | **Rejected / deferred** | — |
+| `%image` | Image insertion | **Out of scope** in the 2D DSL v1 reference | — |
+
+### `%options` keys
+
+`lockViewport`, `expressionsCollapsed`, `keypad`, `graphpaper`, `expressions`,
+`settingsMenu`, `zoomButtons`, `border`, `pointsOfInterest`,
+`expressionsTopbar`, `singleVariableSolutions`, `images`, `folders`,
+`administerSecretFolders`, `authorFeatures`.
+
+### `%settings` keys
+
+| Key | Accepted values | Native calculator |
+|---|---|---|
+| `xAxisArrowMode`, `yAxisArrowMode` | `none`, `positive`, `both` | **Rendered** as axis arrowheads |
+| `xAxisLabel`, `yAxisLabel` | String | **Rendered** beside the positive ends of the axes |
+| `degreeMode` | Boolean | **Rendered**; affects direct and inverse trigonometric functions in DSL expressions |
+
+`showGrid`, `showXAxis`, `showYAxis`, `polarMode`, `xAxisScale`, and
+`yAxisScale` are deferred in the 2D reference and are not accepted settings.
+
+### `%table` column keys
+
+`latex`, `values=(...)`, `color`/`colour`, `hidden`, `points`, `lines`,
+`lineStyle`, `lineWidth`, `lineOpacity`, `pointStyle`, `pointSize`,
+`pointOpacity`, `drag`/`dragMode`. The deprecated `columnMode` is not accepted.
+The native renderer pairs columns by matching labels (`x`, `y`, `x_1`, `y_1`,
+and so on), plots finite numeric values, and supports point/line styling,
+visibility, and hexadecimal colors. Paired columns must have the same number
+of values and no more than 4,096 rows. Draggable table points remain unsupported
+and produce a warning.
+
+## Implementation sequence
+
+Keep each item independently testable. Update the status tables when a feature
+is actually rendered; parsing or metadata preservation alone is not completion.
+
+1. **Curve styling** — `lineWidth`, `lineStyle`, and `lineOpacity`. Implemented
+   in this increment.
+2. **Graph settings and options** — documented axis labels/arrows and
+   degree-mode settings are implemented; calculator UI options remain
+   explicitly unsupported.
+3. **Points and labels** — fixed point expressions, `pointStyle`, `pointSize`,
+   `pointOpacity`, `showLabel`, `label`, `labelSize`, and `labelOrientation`.
+   Implemented in this increment; dependent points and draggable points remain
+   unsupported.
+4. **Definitions and sliders** — shared variables, slider bounds, and
+   dependency-aware resampling. Implemented in this increment; named slider
+   controls are shown in DSL mode.
+5. **Tables and notes** — implemented for paired numeric x/y columns, table
+   point/line styling, and plain-text notes. Tables are shown in the DSL panel
+   and plotted; previews display up to 100 rows. Hexadecimal `#rrggbb` colors
+   are accepted for curves, points, and table columns.
+6. **Parametric and polar curves** — sample coordinate pairs over
+   `parametricDomain` and `r=f(\theta)` over `polarDomain`, resolve shared
+   definitions, and draw the resulting paths. Implemented in this increment.
+7. **Vectors, complex numbers, and matrix transforms** — draw origin-based
+   vectors and complex pairs; apply row-major 2×2 matrices to vectors and
+   display both the source and transformed arrows. Implemented in this
+   increment.
+8. **Regions and implicit graphs** — piecewise/inequality fills and implicit
+   curves, with adaptive or grid-based sampling as appropriate.
+9. **Remaining DSL semantics** — `secret`, additional settings, and any
+   verification constructs only after their behavior is defined and testable.
+
+The separate production `desmos3d` compiler and API remain outside this
+prototype. Do not treat the native extensions above as production DSL parity.

@@ -1,17 +1,52 @@
 import type { Viewport } from "./viewport";
-import type { DslDiagnostic, NativeGraphDocument } from "./engine";
+import type {
+  DslDiagnostic,
+  NativeGraphDocument,
+  NativeGraphSettings,
+  NativeTableSeries,
+} from "./engine";
 import { screenToWorld, worldToScreen } from "./viewport";
+import type { Plot3DAxes, Plot3DExpression, Plot3D, Plot3DSample } from "./plot3d";
 
 type Expression = {
   id: string;
   latex: string;
   color: string;
   visible: boolean;
+  independentVariable?: "x" | "y";
+  variableName?: string;
+  initialValue?: number;
+  sliderBounds?: { min: number; max: number; step?: number };
+  point?: { x: number; y: number };
+  vector?: { x: number; y: number };
+  transformedVector?: { x: number; y: number };
+  lineWidth?: number;
+  lineStyle?: "SOLID" | "DASHED" | "DOTTED";
+  lineOpacity?: number;
+  text?: string;
+  tableSeries?: NativeTableSeries[];
+  pointStyle?: "POINT" | "OPEN" | "CROSS" | "SQUARE" | "PLUS" | "TRIANGLE" | "DIAMOND" | "STAR";
+  pointSize?: number;
+  pointOpacity?: number;
+  showLabel?: boolean;
+  label?: string;
+  labelScale?: number;
+  labelOrientation?: "DEFAULT" | "ABOVE" | "BELOW" | "LEFT" | "RIGHT";
+  plane?: "xy" | "xz" | "yz";
 };
 
 type WorkerResult = {
   revision: number;
-  results?: Array<{ id: string; samples?: Float64Array; error?: string }>;
+  results?: Array<{
+    id: string;
+    independentVariable?: "x" | "y";
+    variables?: string[];
+    samples?: Float64Array;
+    path?: Float64Array;
+    plane?: "xy" | "xz" | "yz";
+    surface?: Plot3DSample["surface"];
+    error?: string;
+  }>;
   fatalError?: string;
   dslMode?: boolean;
   graph?: NativeGraphDocument;
@@ -25,12 +60,25 @@ export class Plot {
   private readonly context: CanvasRenderingContext2D;
   private readonly worker: Worker;
   private readonly resizeObserver: ResizeObserver;
+  private plot3d: Plot3D | undefined;
   private viewport: Viewport = { ...initialViewport };
+  private settings: NativeGraphSettings = {};
   private expressions: Expression[] = [];
   private samples = new Map<string, Float64Array>();
+  private pathSamples = new Map<string, Float64Array>();
+  private surfaceSamples = new Map<string, Plot3DSample>();
+  private is3dMode = false;
+  private plane: "xy" | "xz" | "yz" = "xy";
+  private axes: Plot3DAxes = { xLogScale: false, yLogScale: false, zLogScale: false };
+  private dslMode = false;
+  private dslSource = "";
+  private sliderValues: Record<string, number> = {};
+  private expressionSliderValues: Record<string, number> = {};
+  private applyDslBounds = false;
   private revision = 0;
   private width = 0;
   private height = 0;
+  private destroyed = false;
   private pendingTimer: number | undefined;
   private drag: { x: number; y: number } | undefined;
   private readonly pointers = new Map<number, { x: number; y: number }>();
@@ -40,12 +88,21 @@ export class Plot {
   private readonly onDiagnostics: (diagnostics: Map<string, string>) => void;
   private readonly onFatalError: (message: string) => void;
   private readonly onDslDiagnostics: (diagnostics: DslDiagnostic[]) => void;
+  private readonly onDslGraph: (graph: NativeGraphDocument | undefined) => void;
+  private readonly onExpressionVariables: (
+    variables: Array<{ expressionId: string; name: string; value: number }>,
+  ) => void;
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
+    private readonly threeContainer: HTMLElement,
     onDiagnostics: (diagnostics: Map<string, string>) => void,
     onFatalError: (message: string) => void,
     onDslDiagnostics: (diagnostics: DslDiagnostic[]) => void = () => {},
+    onDslGraph: (graph: NativeGraphDocument | undefined) => void = () => {},
+    onExpressionVariables: (
+      variables: Array<{ expressionId: string; name: string; value: number }>,
+    ) => void = () => {},
   ) {
     const context = canvas.getContext("2d");
     if (!context) {
@@ -55,6 +112,8 @@ export class Plot {
     this.onDiagnostics = onDiagnostics;
     this.onFatalError = onFatalError;
     this.onDslDiagnostics = onDslDiagnostics;
+    this.onDslGraph = onDslGraph;
+    this.onExpressionVariables = onExpressionVariables;
     this.worker = new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
     this.worker.addEventListener("message", (event: MessageEvent<WorkerResult>) => {
       if (event.data.revision !== this.revision) return;
@@ -63,31 +122,76 @@ export class Plot {
         return;
       }
       if (event.data.dslMode) {
+        this.settings = event.data.graph?.settings ?? {};
         this.expressions = (event.data.graph?.expressions ?? []).map((expression, index) => ({
           id: expression.id,
           latex: expression.latex,
+          independentVariable: expression.independentVariable,
+          variableName: expression.variableName,
+          initialValue: expression.initialValue,
+          sliderBounds: expression.sliderBounds,
           color: expression.color ?? dslPalette[index % dslPalette.length],
           visible: expression.visible,
+          lineWidth: expression.lineWidth,
+          lineStyle: expression.lineStyle,
+          lineOpacity: expression.lineOpacity,
+          text: expression.text,
+          tableSeries: expression.tableSeries,
+          point: expression.point,
+          vector: expression.vector,
+          transformedVector: expression.transformedVector,
+          pointStyle: expression.pointStyle,
+          pointSize: expression.pointSize,
+          pointOpacity: expression.pointOpacity,
+          showLabel: expression.showLabel,
+          label: expression.label,
+          labelScale: expression.labelScale,
+          labelOrientation: expression.labelOrientation,
+          plane: expression.plane,
         }));
-        const bounds = event.data.graph?.bounds;
-        this.viewport = bounds
-          ? {
-              xMin: bounds.left,
-              xMax: bounds.right,
-              yMin: bounds.bottom,
-              yMax: bounds.top,
-            }
-          : { ...initialViewport };
+        if (this.applyDslBounds) {
+          const bounds = event.data.graph?.bounds;
+          this.viewport = bounds
+            ? {
+                xMin: bounds.left,
+                xMax: bounds.right,
+                yMin: bounds.bottom,
+                yMax: bounds.top,
+              }
+            : { ...initialViewport };
+          this.applyDslBounds = false;
+        }
       }
       const diagnostics = new Map<string, string>();
+      const variables = (event.data.results ?? []).flatMap((result) =>
+        [...(result.variables ?? [])].sort().map((name) => {
+          this.expressionSliderValues[name] ??= 1;
+          return {
+            expressionId: result.id,
+            name,
+            value: this.expressionSliderValues[name],
+          };
+        }),
+      );
+      this.onExpressionVariables(variables);
       this.samples.clear();
+      this.pathSamples.clear();
+      this.surfaceSamples.clear();
       for (const result of event.data.results ?? []) {
+        const expression = this.expressions.find((item) => item.id === result.id);
+        if (expression && result.independentVariable) {
+          expression.independentVariable = result.independentVariable;
+        }
         if (result.samples) this.samples.set(result.id, result.samples);
+        if (result.path) this.pathSamples.set(result.id, result.path);
+        if (result.surface) this.surfaceSamples.set(result.id, result);
+        if (expression && result.plane) expression.plane = result.plane;
         if (result.error) diagnostics.set(result.id, result.error);
       }
       this.onDiagnostics(diagnostics);
       if (event.data.dslMode) {
         this.onDslDiagnostics(event.data.dslDiagnostics ?? []);
+        this.onDslGraph(event.data.graph);
       }
       this.draw();
     });
@@ -96,23 +200,45 @@ export class Plot {
     canvas.addEventListener("pointermove", this.onPointerMove);
     canvas.addEventListener("pointerup", this.onPointerUp);
     canvas.addEventListener("pointercancel", this.onPointerUp);
+    canvas.addEventListener("keydown", this.onCanvasKeyDown);
     canvas.addEventListener("wheel", this.onWheel, { passive: false });
     this.resizeObserver = new ResizeObserver(() => this.resize());
     this.resizeObserver.observe(canvas);
+    this.resizeObserver.observe(threeContainer);
     this.resize();
   }
 
   setExpressions(expressions: Expression[]): void {
+    this.dslMode = false;
+    this.dslSource = "";
+    this.sliderValues = {};
+    this.applyDslBounds = false;
     this.expressions = expressions;
+    this.settings = {};
+    this.samples.clear();
+    this.pathSamples.clear();
+    this.surfaceSamples.clear();
     this.revision += 1;
     this.draw();
     if (this.pendingTimer !== undefined) window.clearTimeout(this.pendingTimer);
     this.pendingTimer = window.setTimeout(() => this.requestSamples(), 55);
   }
 
+  setExpressionAppearance(expressions: Expression[]): void {
+    this.expressions = expressions;
+    this.draw();
+  }
+
   setDsl(source: string): void {
+    this.dslMode = true;
+    this.dslSource = source;
+    this.sliderValues = {};
+    this.applyDslBounds = true;
     this.expressions = [];
+    this.settings = {};
     this.samples.clear();
+    this.pathSamples.clear();
+    this.surfaceSamples.clear();
     this.revision += 1;
     this.draw();
     if (this.pendingTimer !== undefined) window.clearTimeout(this.pendingTimer);
@@ -122,51 +248,203 @@ export class Plot {
       source,
       xMin: this.viewport.xMin,
       xMax: this.viewport.xMax,
+      yMin: this.viewport.yMin,
+      yMax: this.viewport.yMax,
+      sliderValues: this.sliderValues,
+      useDocumentBounds: !(this.is3dMode && (this.axes.xLogScale || this.axes.yLogScale)),
       sampleCount: Math.min(4096, Math.max(512, Math.ceil(this.width * 1.5))),
+      is3d: this.is3dMode,
+      xLogScale: this.is3dMode && this.axes.xLogScale,
+      yLogScale: this.is3dMode && this.axes.yLogScale,
+      zLogScale: this.is3dMode && this.axes.zLogScale,
+      plane: this.plane,
     });
   }
 
+  set3DMode(enabled: boolean): void {
+    if (this.destroyed) return;
+    this.is3dMode = enabled;
+    this.canvas.hidden = enabled;
+    this.threeContainer.hidden = !enabled;
+    this.resize();
+    if (enabled) {
+      void this.load3DRenderer()
+        .then(() => {
+          if (this.destroyed || !this.is3dMode) return;
+          this.resize();
+          this.draw();
+          this.requestSamples();
+        })
+        .catch((error: unknown) => {
+          this.onFatalError(
+            error instanceof Error ? error.message : "The 3D renderer could not start.",
+          );
+        });
+    } else {
+      this.draw();
+      this.requestSamples();
+    }
+  }
+
+  private async load3DRenderer(): Promise<void> {
+    if (this.plot3d || this.destroyed) return;
+    const { Plot3D } = await import("./plot3d");
+    if (!this.destroyed && this.is3dMode && !this.plot3d) {
+      this.plot3d = new Plot3D(this.threeContainer);
+    }
+  }
+
+  set3DOptions(
+    plane: "xy" | "xz" | "yz",
+    axes: Plot3DAxes,
+  ): void {
+    this.plane = plane;
+    this.axes = axes;
+    const positiveXRange = axes.xLogScale || (plane === "yz" && axes.yLogScale);
+    const positiveYRange = axes.yLogScale || (plane !== "xy" && axes.zLogScale);
+    if (positiveXRange && this.viewport.xMin <= 0) {
+      this.viewport.xMin = 0.1;
+      this.viewport.xMax = Math.max(10, this.viewport.xMax);
+    }
+    if (positiveYRange && this.viewport.yMin <= 0) {
+      this.viewport.yMin = 0.1;
+      this.viewport.yMax = Math.max(10, this.viewport.yMax);
+    }
+    this.draw();
+    this.requestSamples();
+  }
+
+  setDslVariable(name: string, value: number): void {
+    if (!this.dslMode || !Number.isFinite(value)) return;
+    this.sliderValues[name] = value;
+    this.queueSampling();
+  }
+
+  setExpressionVariable(name: string, value: number): void {
+    if (!Number.isFinite(value)) return;
+    this.expressionSliderValues[name] = value;
+    this.queueSampling();
+  }
+
   resetView(): void {
+    if (this.destroyed) return;
     this.viewport = { ...initialViewport };
+    if (this.is3dMode) this.plot3d?.resetView();
     this.draw();
     this.requestSamples();
   }
 
   zoom(factor: number): void {
+    if (this.destroyed) return;
+    if (this.is3dMode) {
+      this.plot3d?.zoom(factor);
+      return;
+    }
     this.zoomAt(this.width / 2, this.height / 2, factor);
   }
 
+  destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.resizeObserver.disconnect();
+    this.worker.terminate();
+    if (this.pendingTimer !== undefined) window.clearTimeout(this.pendingTimer);
+    this.canvas.removeEventListener("pointerdown", this.onPointerDown);
+    this.canvas.removeEventListener("pointermove", this.onPointerMove);
+    this.canvas.removeEventListener("pointerup", this.onPointerUp);
+    this.canvas.removeEventListener("pointercancel", this.onPointerUp);
+    this.canvas.removeEventListener("keydown", this.onCanvasKeyDown);
+    this.canvas.removeEventListener("wheel", this.onWheel);
+    this.plot3d?.dispose();
+    this.plot3d = undefined;
+    this.threeContainer.replaceChildren();
+  }
+
   private resize(): void {
-    const rect = this.canvas.getBoundingClientRect();
+    if (this.destroyed) return;
+    const rect = (this.is3dMode ? this.threeContainer : this.canvas).getBoundingClientRect();
     const ratio = Math.min(window.devicePixelRatio || 1, 2.5);
     this.width = Math.max(1, rect.width);
     this.height = Math.max(1, rect.height);
-    this.canvas.width = Math.round(this.width * ratio);
-    this.canvas.height = Math.round(this.height * ratio);
-    this.context.setTransform(ratio, 0, 0, ratio, 0, 0);
+    if (!this.is3dMode) {
+      this.canvas.width = Math.round(this.width * ratio);
+      this.canvas.height = Math.round(this.height * ratio);
+      this.context.setTransform(ratio, 0, 0, ratio, 0, 0);
+    }
+    this.plot3d?.resize();
     this.draw();
     this.requestSamples();
   }
 
   private requestSamples(): void {
-    const visible = this.expressions.filter((expression) => expression.visible);
-    if (visible.length === 0 || this.width < 2) {
+    if (this.dslMode) {
+      if (this.width < 2) return;
+      this.revision += 1;
+      this.worker.postMessage({
+        kind: "desmos-dsl",
+        revision: this.revision,
+        source: this.dslSource,
+        xMin: this.viewport.xMin,
+        xMax: this.viewport.xMax,
+        yMin: this.viewport.yMin,
+        yMax: this.viewport.yMax,
+        sliderValues: this.sliderValues,
+        useDocumentBounds: false,
+        sampleCount: Math.min(4096, Math.max(512, Math.ceil(this.width * 1.5))),
+        is3d: this.is3dMode,
+        xLogScale: this.is3dMode && this.axes.xLogScale,
+        yLogScale: this.is3dMode && this.axes.yLogScale,
+        zLogScale: this.is3dMode && this.axes.zLogScale,
+        plane: this.plane,
+      });
+      return;
+    }
+    const expressions = this.expressions.filter((expression) => !expression.point);
+    if (expressions.length === 0 || this.width < 2) {
       this.samples.clear();
       this.onDiagnostics(new Map());
+      this.onExpressionVariables([]);
       this.draw();
       return;
     }
     this.revision += 1;
     this.worker.postMessage({
       revision: this.revision,
-      expressions: visible.map(({ id, latex }) => ({ id, latex })),
+      expressions: expressions.map(({ id, latex, visible }) => ({ id, latex, visible })),
       xMin: this.viewport.xMin,
       xMax: this.viewport.xMax,
+      yMin: this.viewport.yMin,
+      yMax: this.viewport.yMax,
       sampleCount: Math.min(4096, Math.max(512, Math.ceil(this.width * 1.5))),
+      sliderValues: this.expressionSliderValues,
+      is3d: this.is3dMode,
+      xLogScale: this.is3dMode && this.axes.xLogScale,
+      yLogScale: this.is3dMode && this.axes.yLogScale,
+      zLogScale: this.is3dMode && this.axes.zLogScale,
+      plane: this.plane,
     });
   }
 
   private draw(): void {
+    if (this.is3dMode) {
+      if (!this.plot3d) return;
+      const graphSamples = new Map<string, Plot3DSample>();
+      for (const [id, samples] of this.samples) graphSamples.set(id, { samples });
+      for (const [id, path] of this.pathSamples) {
+        graphSamples.set(id, { ...graphSamples.get(id), path });
+      }
+      for (const [id, surface] of this.surfaceSamples) {
+        graphSamples.set(id, { ...graphSamples.get(id), surface: surface.surface });
+      }
+      this.plot3d.setGraph(
+        this.expressions as Plot3DExpression[],
+        graphSamples,
+        this.viewport,
+        this.plane,
+        this.axes,
+      );
+      return;
+    }
     const { context, width, height } = this;
     context.clearRect(0, 0, width, height);
     this.drawGrid();
@@ -177,14 +455,61 @@ export class Plot {
     context.clip();
     for (const expression of this.expressions) {
       if (!expression.visible) continue;
+      if (expression.variableName) continue;
+      if (expression.text !== undefined) continue;
+      if (expression.tableSeries) {
+        for (const series of expression.tableSeries) {
+          this.drawTableSeries(expression, series);
+        }
+        continue;
+      }
+      if (expression.point) {
+        this.drawPoint(expression, expression.point);
+        continue;
+      }
+      if (expression.vector) {
+        if (expression.transformedVector) {
+          this.drawVector(expression, expression.vector, true, false);
+          this.drawVector(expression, expression.transformedVector, false, true);
+        } else {
+          this.drawVector(expression, expression.vector, false, true);
+        }
+        continue;
+      }
+      const path = this.pathSamples.get(expression.id);
+      if (path) {
+        this.drawPathCurve(
+          path,
+          expression.color,
+          expression.lineWidth,
+          expression.lineStyle,
+          expression.lineOpacity,
+        );
+        if (expression.showLabel && expression.label) {
+          this.drawPathLabel(path, expression);
+        }
+        continue;
+      }
       const values = this.samples.get(expression.id);
-      if (values) this.drawCurve(values, expression.color);
+      if (values) {
+        this.drawCurve(
+          values,
+          expression.color,
+          expression.lineWidth,
+          expression.lineStyle,
+          expression.lineOpacity,
+          expression.independentVariable,
+        );
+        if (expression.showLabel && expression.label) {
+          this.drawCurveLabel(values, expression, expression.independentVariable);
+        }
+      }
     }
     context.restore();
   }
 
   private drawGrid(): void {
-    const { context, width, height, viewport } = this;
+    const { context, width, height, viewport, settings } = this;
     context.fillStyle = "#fbfcf9";
     context.fillRect(0, 0, width, height);
 
@@ -211,17 +536,20 @@ export class Plot {
     context.strokeStyle = "#82938f";
     context.lineWidth = 1.3;
     context.beginPath();
+    let axisY: number | undefined;
+    let axisX: number | undefined;
     if (viewport.yMin <= 0 && viewport.yMax >= 0) {
-      const y = worldToScreen(0, 0, viewport, width, height).y;
-      context.moveTo(0, y);
-      context.lineTo(width, y);
+      axisY = worldToScreen(0, 0, viewport, width, height).y;
+      context.moveTo(0, axisY);
+      context.lineTo(width, axisY);
     }
     if (viewport.xMin <= 0 && viewport.xMax >= 0) {
-      const x = worldToScreen(0, 0, viewport, width, height).x;
-      context.moveTo(x, 0);
-      context.lineTo(x, height);
+      axisX = worldToScreen(0, 0, viewport, width, height).x;
+      context.moveTo(axisX, 0);
+      context.lineTo(axisX, height);
     }
     context.stroke();
+    this.drawAxisArrows(axisX, axisY);
 
     context.textAlign = "left";
     context.textBaseline = "top";
@@ -242,35 +570,508 @@ export class Plot {
         context.fillText(formatTick(y), Math.max(24, axisX - 6), Math.min(height - 16, Math.max(4, py - 7)));
       }
     }
+    this.drawAxisLabels(axisX, axisY);
   }
 
-  private drawCurve(values: Float64Array, color: string): void {
+  private drawAxisArrows(axisX: number | undefined, axisY: number | undefined): void {
+    const { context, width, height, settings } = this;
+    context.save();
+    context.fillStyle = "#82938f";
+
+    if (axisY !== undefined) {
+      const mode = settings.xAxisArrowMode ?? "NONE";
+      if (mode === "POSITIVE" || mode === "BOTH") {
+        this.drawArrowHead(width - 2, axisY, "right");
+      }
+      if (mode === "BOTH") this.drawArrowHead(2, axisY, "left");
+    }
+    if (axisX !== undefined) {
+      const mode = settings.yAxisArrowMode ?? "NONE";
+      if (mode === "POSITIVE" || mode === "BOTH") {
+        this.drawArrowHead(axisX, 2, "up");
+      }
+      if (mode === "BOTH") this.drawArrowHead(axisX, height - 2, "down");
+    }
+    context.restore();
+  }
+
+  private drawArrowHead(
+    x: number,
+    y: number,
+    direction: "left" | "right" | "up" | "down",
+  ): void {
+    const { context } = this;
+    const size = 6;
+    context.beginPath();
+    if (direction === "right") {
+      context.moveTo(x, y);
+      context.lineTo(x - size, y - size / 2);
+      context.lineTo(x - size, y + size / 2);
+    } else if (direction === "left") {
+      context.moveTo(x, y);
+      context.lineTo(x + size, y - size / 2);
+      context.lineTo(x + size, y + size / 2);
+    } else if (direction === "up") {
+      context.moveTo(x, y);
+      context.lineTo(x - size / 2, y + size);
+      context.lineTo(x + size / 2, y + size);
+    } else {
+      context.moveTo(x, y);
+      context.lineTo(x - size / 2, y - size);
+      context.lineTo(x + size / 2, y - size);
+    }
+    context.closePath();
+    context.fill();
+  }
+
+  private drawVector(
+    expression: Expression,
+    vector: { x: number; y: number },
+    subdued: boolean,
+    showLabel: boolean,
+  ): void {
     const { context, width, height, viewport } = this;
-    const xStep = (viewport.xMax - viewport.xMin) / (values.length - 1);
+    const origin = worldToScreen(0, 0, viewport, width, height);
+    const tip = worldToScreen(vector.x, vector.y, viewport, width, height);
+    const dx = tip.x - origin.x;
+    const dy = tip.y - origin.y;
+    const length = Math.hypot(dx, dy);
+
+    context.save();
+    context.strokeStyle = expression.color;
+    context.fillStyle = expression.color;
+    context.lineWidth = expression.lineWidth ?? 2;
+    context.globalAlpha = (expression.lineOpacity ?? 1) * (subdued ? 0.4 : 1);
+    context.setLineDash(
+      subdued
+        ? [5, 4]
+        : expression.lineStyle === "DASHED"
+          ? [6, 4]
+          : expression.lineStyle === "DOTTED"
+            ? [2, 3]
+            : [],
+    );
+    if (length === 0) {
+      context.beginPath();
+      context.arc(tip.x, tip.y, 3, 0, Math.PI * 2);
+      context.fill();
+    } else {
+      context.beginPath();
+      context.moveTo(origin.x, origin.y);
+      context.lineTo(tip.x, tip.y);
+      context.stroke();
+      this.drawVectorArrowHead(tip.x, tip.y, dx, dy);
+    }
+    context.restore();
+
+    if (showLabel && expression.showLabel && expression.label) {
+      this.drawLabel(
+        expression.label,
+        tip.x,
+        tip.y,
+        expression.labelOrientation ?? "DEFAULT",
+        expression.labelScale ?? 1,
+        expression.color,
+      );
+    }
+  }
+
+  private drawVectorArrowHead(tipX: number, tipY: number, dx: number, dy: number): void {
+    const { context } = this;
+    const angle = Math.atan2(dy, dx);
+    const size = 8;
+    const wingAngle = 0.48;
+    context.beginPath();
+    context.moveTo(tipX, tipY);
+    context.lineTo(
+      tipX - size * Math.cos(angle - wingAngle),
+      tipY - size * Math.sin(angle - wingAngle),
+    );
+    context.lineTo(
+      tipX - size * Math.cos(angle + wingAngle),
+      tipY - size * Math.sin(angle + wingAngle),
+    );
+    context.closePath();
+    context.fill();
+  }
+
+  private drawAxisLabels(axisX: number | undefined, axisY: number | undefined): void {
+    const { context, width, height } = this;
+    context.save();
+    context.fillStyle = "#71827f";
+    context.font = "11px ui-sans-serif, system-ui, sans-serif";
+
+    if (this.settings.xAxisLabel) {
+      const y = axisY ?? height - 10;
+      context.textAlign = "right";
+      context.textBaseline = "bottom";
+      context.fillText(
+        this.settings.xAxisLabel,
+        width - 8,
+        Math.min(height - 8, Math.max(14, y - 6)),
+      );
+    }
+    if (this.settings.yAxisLabel) {
+      const x = axisX ?? 8;
+      context.textAlign = "left";
+      context.textBaseline = "top";
+      context.fillText(this.settings.yAxisLabel, Math.min(width - 8, Math.max(8, x + 6)), 8);
+    }
+    context.restore();
+  }
+
+  private drawTableSeries(expression: Expression, series: NativeTableSeries): void {
+    if (!series.visible) return;
+    const color = series.color ?? expression.color ?? "#14748a";
+    if (series.showLines && series.points.length > 1) {
+      const { context, width, height, viewport } = this;
+      const lineWidth = series.lineWidth ?? 2.5;
+      context.save();
+      context.beginPath();
+      context.strokeStyle = color;
+      context.lineWidth = lineWidth;
+      context.globalAlpha = series.lineOpacity ?? 1;
+      context.lineJoin = "round";
+      context.lineCap = series.lineStyle === "DOTTED" ? "round" : "butt";
+      context.setLineDash(
+        series.lineStyle === "DASHED"
+          ? [lineWidth * 6, lineWidth * 4]
+          : series.lineStyle === "DOTTED"
+            ? [lineWidth, lineWidth * 2]
+            : [],
+      );
+      let penDown = false;
+      for (const point of series.points) {
+        const position = worldToScreen(point.x, point.y, viewport, width, height);
+        if (!Number.isFinite(position.x) || !Number.isFinite(position.y)) {
+          penDown = false;
+          continue;
+        }
+        if (penDown) context.lineTo(position.x, position.y);
+        else context.moveTo(position.x, position.y);
+        penDown = true;
+      }
+      context.stroke();
+      context.restore();
+    }
+    if (series.showPoints) {
+      const pointExpression: Expression = {
+        ...expression,
+        color,
+        visible: true,
+        pointStyle: series.pointStyle ?? expression.pointStyle,
+        pointSize: series.pointSize ?? expression.pointSize,
+        pointOpacity: series.pointOpacity ?? expression.pointOpacity,
+      };
+      for (const point of series.points) this.drawPoint(pointExpression, point);
+    }
+  }
+
+  private drawCurve(
+    values: Float64Array,
+    color: string,
+    lineWidth = 2.5,
+    lineStyle: "SOLID" | "DASHED" | "DOTTED" = "SOLID",
+    lineOpacity = 1,
+    independentVariable: "x" | "y" = "x",
+  ): void {
+    const { context, width, height, viewport } = this;
+    const rangeMin = independentVariable === "y" ? viewport.yMin : viewport.xMin;
+    const rangeMax = independentVariable === "y" ? viewport.yMax : viewport.xMax;
+    const step = (rangeMax - rangeMin) / (values.length - 1);
+    context.save();
     context.beginPath();
     context.strokeStyle = color;
-    context.lineWidth = 2.5;
+    context.lineWidth = lineWidth;
+    context.globalAlpha = lineOpacity;
     context.lineJoin = "round";
+    context.lineCap = lineStyle === "DOTTED" ? "round" : "butt";
+    context.setLineDash(
+      lineStyle === "DASHED"
+        ? [lineWidth * 6, lineWidth * 4]
+        : lineStyle === "DOTTED"
+          ? [lineWidth, lineWidth * 2]
+          : [],
+    );
     let penDown = false;
-    let lastY = 0;
+    let lastDependentCoordinate = 0;
     for (let index = 0; index < values.length; index += 1) {
       const value = values[index];
       if (!Number.isFinite(value)) {
         penDown = false;
         continue;
       }
-      const point = worldToScreen(viewport.xMin + index * xStep, value, viewport, width, height);
-      if (!Number.isFinite(point.y) || point.y < -height * 8 || point.y > height * 9) {
+      const independentValue = rangeMin + index * step;
+      const point =
+        independentVariable === "y"
+          ? worldToScreen(value, independentValue, viewport, width, height)
+          : worldToScreen(independentValue, value, viewport, width, height);
+      const dependentCoordinate = independentVariable === "y" ? point.x : point.y;
+      const dependentLimit = independentVariable === "y" ? width : height;
+      if (
+        !Number.isFinite(dependentCoordinate) ||
+        dependentCoordinate < -dependentLimit * 8 ||
+        dependentCoordinate > dependentLimit * 9
+      ) {
         penDown = false;
         continue;
       }
-      if (penDown && Math.abs(point.y - lastY) > height * 0.5) penDown = false;
+      if (
+        penDown &&
+        Math.abs(dependentCoordinate - lastDependentCoordinate) > dependentLimit * 0.5
+      ) {
+        penDown = false;
+      }
       if (penDown) context.lineTo(point.x, point.y);
       else context.moveTo(point.x, point.y);
-      lastY = point.y;
+      lastDependentCoordinate = dependentCoordinate;
       penDown = true;
     }
     context.stroke();
+    context.restore();
+  }
+
+  private drawPathCurve(
+    path: Float64Array,
+    color: string,
+    lineWidth = 2.5,
+    lineStyle: "SOLID" | "DASHED" | "DOTTED" = "SOLID",
+    lineOpacity = 1,
+  ): void {
+    const { context, width, height, viewport } = this;
+    context.save();
+    context.beginPath();
+    context.strokeStyle = color;
+    context.lineWidth = lineWidth;
+    context.globalAlpha = lineOpacity;
+    context.lineJoin = "round";
+    context.lineCap = lineStyle === "DOTTED" ? "round" : "butt";
+    context.setLineDash(
+      lineStyle === "DASHED"
+        ? [lineWidth * 6, lineWidth * 4]
+        : lineStyle === "DOTTED"
+          ? [lineWidth, lineWidth * 2]
+          : [],
+    );
+    let penDown = false;
+    let previous: { x: number; y: number } | undefined;
+    for (let index = 0; index + 1 < path.length; index += 2) {
+      const x = path[index];
+      const y = path[index + 1];
+      if (!Number.isFinite(x) || !Number.isFinite(y)) {
+        penDown = false;
+        previous = undefined;
+        continue;
+      }
+      const point = worldToScreen(x, y, viewport, width, height);
+      if (
+        point.x < -width * 8 ||
+        point.x > width * 9 ||
+        point.y < -height * 8 ||
+        point.y > height * 9
+      ) {
+        penDown = false;
+        previous = undefined;
+        continue;
+      }
+      if (
+        previous &&
+        Math.hypot(point.x - previous.x, point.y - previous.y) >
+          Math.hypot(width, height) * 0.5
+      ) {
+        penDown = false;
+      }
+      if (penDown) context.lineTo(point.x, point.y);
+      else context.moveTo(point.x, point.y);
+      previous = point;
+      penDown = true;
+    }
+    context.stroke();
+    context.restore();
+  }
+
+  private drawPathLabel(path: Float64Array, expression: Expression): void {
+    const { width, height, viewport } = this;
+    let labelPosition: { x: number; y: number } | undefined;
+    let nearestCenter = Number.POSITIVE_INFINITY;
+    for (let index = 0; index + 1 < path.length; index += 2) {
+      const x = path[index];
+      const y = path[index + 1];
+      if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+      const position = worldToScreen(x, y, viewport, width, height);
+      if (
+        position.x < 40 ||
+        position.x > width - 40 ||
+        position.y < 20 ||
+        position.y > height - 20
+      ) {
+        continue;
+      }
+      const centerDistance = Math.abs(position.x - width / 2) + Math.abs(position.y - height / 2);
+      if (centerDistance < nearestCenter) {
+        nearestCenter = centerDistance;
+        labelPosition = position;
+      }
+    }
+    if (!labelPosition) return;
+    this.drawLabel(
+      expression.label ?? expression.id,
+      labelPosition.x,
+      labelPosition.y,
+      expression.labelOrientation ?? "DEFAULT",
+      expression.labelScale ?? 1,
+      expression.color,
+    );
+  }
+
+  private drawPoint(expression: Expression, point: { x: number; y: number }): void {
+    const { context, width, height, viewport } = this;
+    const position = worldToScreen(point.x, point.y, viewport, width, height);
+    const diameter = expression.pointSize ?? 9;
+    const radius = diameter / 2;
+    const style = expression.pointStyle ?? "POINT";
+
+    context.save();
+    context.strokeStyle = expression.color;
+    context.fillStyle = expression.color;
+    context.lineWidth = Math.max(1, diameter / 7);
+    context.globalAlpha = expression.pointOpacity ?? 1;
+    context.beginPath();
+
+    if (style === "POINT" || style === "OPEN") {
+      context.arc(position.x, position.y, radius, 0, Math.PI * 2);
+      if (style === "POINT") context.fill();
+      else context.stroke();
+    } else if (style === "SQUARE") {
+      context.fillRect(position.x - radius, position.y - radius, diameter, diameter);
+    } else if (style === "CROSS" || style === "PLUS") {
+      if (style === "CROSS") {
+        context.moveTo(position.x - radius, position.y - radius);
+        context.lineTo(position.x + radius, position.y + radius);
+        context.moveTo(position.x - radius, position.y + radius);
+        context.lineTo(position.x + radius, position.y - radius);
+      } else {
+        context.moveTo(position.x - radius, position.y);
+        context.lineTo(position.x + radius, position.y);
+        context.moveTo(position.x, position.y - radius);
+        context.lineTo(position.x, position.y + radius);
+      }
+      context.stroke();
+    } else {
+      const vertices = style === "TRIANGLE" ? 3 : style === "DIAMOND" ? 4 : 10;
+      const rotation = style === "DIAMOND" ? Math.PI / 4 : -Math.PI / 2;
+      for (let index = 0; index < vertices; index += 1) {
+        const vertexRadius = style === "STAR" && index % 2 === 1 ? radius * 0.45 : radius;
+        const angle = rotation + (index * Math.PI * 2) / vertices;
+        const x = position.x + Math.cos(angle) * vertexRadius;
+        const y = position.y + Math.sin(angle) * vertexRadius;
+        if (index === 0) context.moveTo(x, y);
+        else context.lineTo(x, y);
+      }
+      context.closePath();
+      context.fill();
+    }
+    context.restore();
+
+    if (expression.showLabel && expression.label) {
+      this.drawLabel(
+        expression.label,
+        position.x,
+        position.y,
+        expression.labelOrientation ?? "DEFAULT",
+        expression.labelScale ?? 1,
+        expression.color,
+        radius,
+      );
+    }
+  }
+
+  private drawCurveLabel(
+    values: Float64Array,
+    expression: Expression,
+    independentVariable: "x" | "y" = "x",
+  ): void {
+    const { width, height, viewport } = this;
+    const rangeMin = independentVariable === "y" ? viewport.yMin : viewport.xMin;
+    const rangeMax = independentVariable === "y" ? viewport.yMax : viewport.xMax;
+    const step = (rangeMax - rangeMin) / (values.length - 1);
+    let labelPosition: { x: number; y: number } | undefined;
+    let nearestCenter = Number.POSITIVE_INFINITY;
+    for (let index = 0; index < values.length; index += 1) {
+      const value = values[index];
+      if (!Number.isFinite(value)) continue;
+      const independentValue = rangeMin + index * step;
+      const position =
+        independentVariable === "y"
+          ? worldToScreen(value, independentValue, viewport, width, height)
+          : worldToScreen(independentValue, value, viewport, width, height);
+      if (
+        position.x < 40 ||
+        position.x > width - 40 ||
+        position.y < 20 ||
+        position.y > height - 20
+      ) {
+        continue;
+      }
+      const centerDistance = Math.abs(position.x - width / 2) + Math.abs(position.y - height / 2);
+      if (centerDistance < nearestCenter) {
+        nearestCenter = centerDistance;
+        labelPosition = position;
+      }
+    }
+    if (!labelPosition) return;
+    this.drawLabel(
+      expression.label ?? expression.id,
+      labelPosition.x,
+      labelPosition.y,
+      expression.labelOrientation ?? "DEFAULT",
+      expression.labelScale ?? 1,
+      expression.color,
+    );
+  }
+
+  private drawLabel(
+    label: string,
+    x: number,
+    y: number,
+    orientation: "DEFAULT" | "ABOVE" | "BELOW" | "LEFT" | "RIGHT",
+    scale: number,
+    color: string,
+    offset = 0,
+  ): void {
+    const { context } = this;
+    const gap = offset + 5;
+    context.save();
+    context.fillStyle = color;
+    context.font = `${12 * scale}px ui-sans-serif, system-ui, sans-serif`;
+
+    switch (orientation) {
+      case "ABOVE":
+        context.textAlign = "center";
+        context.textBaseline = "bottom";
+        context.fillText(label, x, y - gap);
+        break;
+      case "BELOW":
+        context.textAlign = "center";
+        context.textBaseline = "top";
+        context.fillText(label, x, y + gap);
+        break;
+      case "LEFT":
+        context.textAlign = "right";
+        context.textBaseline = "middle";
+        context.fillText(label, x - gap, y);
+        break;
+      case "RIGHT":
+        context.textAlign = "left";
+        context.textBaseline = "middle";
+        context.fillText(label, x + gap, y);
+        break;
+      default:
+        context.textAlign = "left";
+        context.textBaseline = "bottom";
+        context.fillText(label, x + gap, y - gap);
+    }
+    context.restore();
   }
 
   private onPointerDown = (event: PointerEvent): void => {
@@ -326,6 +1127,50 @@ export class Plot {
     event.preventDefault();
     const rect = this.canvas.getBoundingClientRect();
     this.zoomAt(event.clientX - rect.left, event.clientY - rect.top, Math.exp(event.deltaY * 0.001));
+  };
+
+  private onCanvasKeyDown = (event: KeyboardEvent): void => {
+    if (event.key === "Home") {
+      event.preventDefault();
+      this.resetView();
+      return;
+    }
+    if (event.key === "+" || event.key === "=") {
+      event.preventDefault();
+      this.zoom(0.8);
+      return;
+    }
+    if (event.key === "-") {
+      event.preventDefault();
+      this.zoom(1.25);
+      return;
+    }
+
+    const xShift =
+      event.key === "ArrowLeft"
+        ? -0.08
+        : event.key === "ArrowRight"
+          ? 0.08
+          : 0;
+    const yShift =
+      event.key === "ArrowDown"
+        ? -0.08
+        : event.key === "ArrowUp"
+          ? 0.08
+          : 0;
+    if (xShift === 0 && yShift === 0) return;
+
+    event.preventDefault();
+    const xOffset = (this.viewport.xMax - this.viewport.xMin) * xShift;
+    const yOffset = (this.viewport.yMax - this.viewport.yMin) * yShift;
+    this.viewport = {
+      xMin: this.viewport.xMin + xOffset,
+      xMax: this.viewport.xMax + xOffset,
+      yMin: this.viewport.yMin + yOffset,
+      yMax: this.viewport.yMax + yOffset,
+    };
+    this.draw();
+    this.requestSamples();
   };
 
   private zoomAt(screenX: number, screenY: number, factor: number): void {

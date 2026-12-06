@@ -2,19 +2,52 @@ export type WasmEngine = {
   memory: WebAssembly.Memory;
   alloc: (byteLength: number) => number;
   dealloc: (pointer: number, byteLength: number) => void;
+  analyze_expression: (expressionPointer: number, expressionLength: number) => number;
+  analyze_3d_expression: (expressionPointer: number, expressionLength: number) => number;
   compile_dsl: (sourcePointer: number, sourceLength: number) => number;
   sample_dsl: (
     sourcePointer: number,
     sourceLength: number,
     xMin: number,
     xMax: number,
+    yMin: number,
+    yMax: number,
+    variablesPointer: number,
+    variablesLength: number,
+    useDocumentBounds: number,
+    is3d: number,
+    xLogScale: number,
+    yLogScale: number,
+    zLogScale: number,
+    plane: number,
     sampleCount: number,
+  ) => number;
+  sample_surface: (
+    expressionPointer: number,
+    expressionLength: number,
+    xMin: number,
+    xMax: number,
+    yMin: number,
+    yMax: number,
+    variablesPointer: number,
+    variablesLength: number,
+    xLogScale: number,
+    yLogScale: number,
+    outputPointer: number,
+    columns: number,
+    rows: number,
   ) => number;
   sample: (
     expressionPointer: number,
     expressionLength: number,
     xMin: number,
     xMax: number,
+    yMin: number,
+    yMax: number,
+    variablesPointer: number,
+    variablesLength: number,
+    xLogScale: number,
+    yLogScale: number,
     outputPointer: number,
     sampleCount: number,
   ) => number;
@@ -51,13 +84,79 @@ export type DesmosDslCompileResult =
   | { ok: true; output: GraphDocument; diagnostics: DslDiagnostic[] }
   | { ok: false; diagnostics: DslDiagnostic[] };
 
+export type NativeGraphSettings = {
+  xAxisArrowMode?: "NONE" | "POSITIVE" | "BOTH";
+  yAxisArrowMode?: "NONE" | "POSITIVE" | "BOTH";
+  xAxisLabel?: string;
+  yAxisLabel?: string;
+  degreeMode?: boolean;
+};
+
+export type NativeTableColumn = {
+  latex: string;
+  values: number[];
+  color?: string;
+  visible: boolean;
+  points?: boolean;
+  lines?: boolean;
+  lineWidth?: number;
+  lineStyle?: "SOLID" | "DASHED" | "DOTTED";
+  lineOpacity?: number;
+  pointStyle?: "POINT" | "OPEN" | "CROSS" | "SQUARE" | "PLUS" | "TRIANGLE" | "DIAMOND" | "STAR";
+  pointSize?: number;
+  pointOpacity?: number;
+};
+
+export type NativeTableSeries = {
+  xLabel: string;
+  yLabel: string;
+  points: Array<{ x: number; y: number }>;
+  color?: string;
+  visible: boolean;
+  showPoints: boolean;
+  showLines: boolean;
+  lineWidth?: number;
+  lineStyle?: "SOLID" | "DASHED" | "DOTTED";
+  lineOpacity?: number;
+  pointStyle?: NativeTableColumn["pointStyle"];
+  pointSize?: number;
+  pointOpacity?: number;
+};
+
 export type NativeGraphDocument = {
   expressions: Array<{
     id: string;
     latex: string;
+    curveKind?: "parametric" | "polar";
+    domain?: { min: number; max: number };
+    xDomain?: { min: number; max: number };
+    yDomain?: { min: number; max: number };
+    zDomain?: { min: number; max: number };
+    plane?: "xy" | "xz" | "yz";
+    independentVariable?: "x" | "y";
+    variableName?: string;
+    initialValue?: number;
+    sliderBounds?: { min: number; max: number; step?: number };
     color?: string;
+    lineWidth?: number;
+    lineStyle?: "SOLID" | "DASHED" | "DOTTED";
+    lineOpacity?: number;
+    point?: { x: number; y: number };
+    vector?: { x: number; y: number };
+    transformedVector?: { x: number; y: number };
+    text?: string;
+    tableColumns?: NativeTableColumn[];
+    tableSeries?: NativeTableSeries[];
+    pointStyle?: "POINT" | "OPEN" | "CROSS" | "SQUARE" | "PLUS" | "TRIANGLE" | "DIAMOND" | "STAR";
+    pointSize?: number;
+    pointOpacity?: number;
+    showLabel?: boolean;
+    label?: string;
+    labelScale?: number;
+    labelOrientation?: "DEFAULT" | "ABOVE" | "BELOW" | "LEFT" | "RIGHT";
     visible: boolean;
   }>;
+  settings?: NativeGraphSettings;
   bounds?: { left: number; right: number; bottom: number; top: number };
 };
 
@@ -65,7 +164,22 @@ export type NativeDslSampleResult =
   | {
       ok: true;
       output: NativeGraphDocument;
-      samples: Array<{ id: string; values: Array<number | null> }>;
+      samples: Array<{
+        id: string;
+        independentVariable: "x" | "y";
+        values: Array<number | null>;
+      }>;
+      paths?: Array<{
+        id: string;
+        kind: "parametric" | "polar";
+        points: Array<{ x: number; y: number } | null>;
+      }>;
+      surfaces?: Array<{
+        id: string;
+        xValues: number[];
+        yValues: number[];
+        zValues: Array<number | null>;
+      }>;
       diagnostics: DslDiagnostic[];
     }
   | { ok: false; samples: []; diagnostics: DslDiagnostic[] };
@@ -85,6 +199,99 @@ function isDiagnostic(value: unknown): value is DslDiagnostic {
     typeof value.col === "number" &&
     (value.id === undefined || typeof value.id === "string") &&
     (value.field === undefined || typeof value.field === "string")
+  );
+}
+
+function isNativeTableColumn(value: unknown): value is NativeTableColumn {
+  const lineStyles = ["SOLID", "DASHED", "DOTTED"];
+  const pointStyles = ["POINT", "OPEN", "CROSS", "SQUARE", "PLUS", "TRIANGLE", "DIAMOND", "STAR"];
+  return (
+    isRecord(value) &&
+    typeof value.latex === "string" &&
+    Array.isArray(value.values) &&
+    value.values.every((item) => typeof item === "number" && Number.isFinite(item)) &&
+    (value.color === undefined || typeof value.color === "string") &&
+    typeof value.visible === "boolean" &&
+    (value.points === undefined || typeof value.points === "boolean") &&
+    (value.lines === undefined || typeof value.lines === "boolean") &&
+    (value.lineWidth === undefined ||
+      (typeof value.lineWidth === "number" &&
+        Number.isFinite(value.lineWidth) &&
+        value.lineWidth > 0)) &&
+    (value.lineStyle === undefined ||
+      (typeof value.lineStyle === "string" && lineStyles.includes(value.lineStyle))) &&
+    (value.lineOpacity === undefined ||
+      (typeof value.lineOpacity === "number" &&
+        Number.isFinite(value.lineOpacity) &&
+        value.lineOpacity >= 0 &&
+        value.lineOpacity <= 1)) &&
+    (value.pointStyle === undefined ||
+      (typeof value.pointStyle === "string" && pointStyles.includes(value.pointStyle))) &&
+    (value.pointSize === undefined ||
+      (typeof value.pointSize === "number" &&
+        Number.isFinite(value.pointSize) &&
+        value.pointSize > 0)) &&
+    (value.pointOpacity === undefined ||
+      (typeof value.pointOpacity === "number" &&
+        Number.isFinite(value.pointOpacity) &&
+        value.pointOpacity >= 0 &&
+        value.pointOpacity <= 1))
+  );
+}
+
+function isNativeTableSeries(value: unknown): value is NativeTableSeries {
+  const lineStyles = ["SOLID", "DASHED", "DOTTED"];
+  const pointStyles = ["POINT", "OPEN", "CROSS", "SQUARE", "PLUS", "TRIANGLE", "DIAMOND", "STAR"];
+  return (
+    isRecord(value) &&
+    typeof value.xLabel === "string" &&
+    typeof value.yLabel === "string" &&
+    Array.isArray(value.points) &&
+    value.points.every(
+      (point) =>
+        isRecord(point) &&
+        typeof point.x === "number" &&
+        Number.isFinite(point.x) &&
+        typeof point.y === "number" &&
+        Number.isFinite(point.y),
+    ) &&
+    (value.color === undefined || typeof value.color === "string") &&
+    typeof value.visible === "boolean" &&
+    typeof value.showPoints === "boolean" &&
+    typeof value.showLines === "boolean" &&
+    (value.lineWidth === undefined ||
+      (typeof value.lineWidth === "number" &&
+        Number.isFinite(value.lineWidth) &&
+        value.lineWidth > 0)) &&
+    (value.lineStyle === undefined ||
+      (typeof value.lineStyle === "string" && lineStyles.includes(value.lineStyle))) &&
+    (value.lineOpacity === undefined ||
+      (typeof value.lineOpacity === "number" &&
+        Number.isFinite(value.lineOpacity) &&
+        value.lineOpacity >= 0 &&
+        value.lineOpacity <= 1)) &&
+    (value.pointStyle === undefined ||
+      (typeof value.pointStyle === "string" && pointStyles.includes(value.pointStyle))) &&
+    (value.pointSize === undefined ||
+      (typeof value.pointSize === "number" &&
+        Number.isFinite(value.pointSize) &&
+        value.pointSize > 0)) &&
+    (value.pointOpacity === undefined ||
+      (typeof value.pointOpacity === "number" &&
+        Number.isFinite(value.pointOpacity) &&
+        value.pointOpacity >= 0 &&
+        value.pointOpacity <= 1))
+  );
+}
+
+function isNativeDomain(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    typeof value.min === "number" &&
+    Number.isFinite(value.min) &&
+    typeof value.max === "number" &&
+    Number.isFinite(value.max) &&
+    value.min < value.max
   );
 }
 
@@ -128,6 +335,8 @@ function isGraphDocument(value: unknown): value is GraphDocument {
 }
 
 function isNativeGraphDocument(value: unknown): value is NativeGraphDocument {
+  const pointStyles = ["POINT", "OPEN", "CROSS", "SQUARE", "PLUS", "TRIANGLE", "DIAMOND", "STAR"];
+  const labelOrientations = ["DEFAULT", "ABOVE", "BELOW", "LEFT", "RIGHT"];
   if (
     !isRecord(value) ||
     !Array.isArray(value.expressions) ||
@@ -136,11 +345,118 @@ function isNativeGraphDocument(value: unknown): value is NativeGraphDocument {
         isRecord(expression) &&
         typeof expression.id === "string" &&
         typeof expression.latex === "string" &&
+        (expression.curveKind === undefined ||
+          expression.curveKind === "parametric" ||
+          expression.curveKind === "polar") &&
+        (expression.domain === undefined ||
+          isNativeDomain(expression.domain)) &&
+        (expression.xDomain === undefined || isNativeDomain(expression.xDomain)) &&
+        (expression.yDomain === undefined || isNativeDomain(expression.yDomain)) &&
+        (expression.zDomain === undefined || isNativeDomain(expression.zDomain)) &&
+        (expression.plane === undefined ||
+          expression.plane === "xy" ||
+          expression.plane === "xz" ||
+          expression.plane === "yz") &&
+          (expression.variableName === undefined || typeof expression.variableName === "string") &&
+          (expression.initialValue === undefined ||
+            (typeof expression.initialValue === "number" &&
+              Number.isFinite(expression.initialValue))) &&
+          (expression.sliderBounds === undefined ||
+            (isRecord(expression.sliderBounds) &&
+              typeof expression.sliderBounds.min === "number" &&
+              Number.isFinite(expression.sliderBounds.min) &&
+              typeof expression.sliderBounds.max === "number" &&
+              Number.isFinite(expression.sliderBounds.max) &&
+              expression.sliderBounds.min < expression.sliderBounds.max &&
+              (expression.sliderBounds.step === undefined ||
+                (typeof expression.sliderBounds.step === "number" &&
+                  Number.isFinite(expression.sliderBounds.step) &&
+                  expression.sliderBounds.step > 0)))) &&
+        (expression.independentVariable === undefined ||
+          expression.independentVariable === "x" ||
+          expression.independentVariable === "y") &&
         typeof expression.visible === "boolean" &&
-        (expression.color === undefined || typeof expression.color === "string"),
+        (expression.color === undefined || typeof expression.color === "string") &&
+        (expression.lineWidth === undefined ||
+          (typeof expression.lineWidth === "number" &&
+            Number.isFinite(expression.lineWidth) &&
+            expression.lineWidth > 0)) &&
+        (expression.lineStyle === undefined ||
+          expression.lineStyle === "SOLID" ||
+          expression.lineStyle === "DASHED" ||
+          expression.lineStyle === "DOTTED") &&
+        (expression.lineOpacity === undefined ||
+          (typeof expression.lineOpacity === "number" &&
+            Number.isFinite(expression.lineOpacity) &&
+            expression.lineOpacity >= 0 &&
+            expression.lineOpacity <= 1)) &&
+        (expression.point === undefined ||
+          (isRecord(expression.point) &&
+            typeof expression.point.x === "number" &&
+            Number.isFinite(expression.point.x) &&
+            typeof expression.point.y === "number" &&
+            Number.isFinite(expression.point.y))) &&
+        (expression.vector === undefined ||
+          (isRecord(expression.vector) &&
+            typeof expression.vector.x === "number" &&
+            Number.isFinite(expression.vector.x) &&
+            typeof expression.vector.y === "number" &&
+            Number.isFinite(expression.vector.y))) &&
+        (expression.transformedVector === undefined ||
+          (isRecord(expression.transformedVector) &&
+            typeof expression.transformedVector.x === "number" &&
+            Number.isFinite(expression.transformedVector.x) &&
+            typeof expression.transformedVector.y === "number" &&
+            Number.isFinite(expression.transformedVector.y))) &&
+        (expression.text === undefined || typeof expression.text === "string") &&
+        (expression.tableColumns === undefined ||
+          (Array.isArray(expression.tableColumns) &&
+            expression.tableColumns.every(isNativeTableColumn))) &&
+        (expression.tableSeries === undefined ||
+          (Array.isArray(expression.tableSeries) &&
+            expression.tableSeries.every(isNativeTableSeries))) &&
+        (expression.pointStyle === undefined ||
+          (typeof expression.pointStyle === "string" &&
+            pointStyles.includes(expression.pointStyle))) &&
+        (expression.pointSize === undefined ||
+          (typeof expression.pointSize === "number" &&
+            Number.isFinite(expression.pointSize) &&
+            expression.pointSize > 0)) &&
+        (expression.pointOpacity === undefined ||
+          (typeof expression.pointOpacity === "number" &&
+            Number.isFinite(expression.pointOpacity) &&
+            expression.pointOpacity >= 0 &&
+            expression.pointOpacity <= 1)) &&
+        (expression.showLabel === undefined || typeof expression.showLabel === "boolean") &&
+        (expression.label === undefined || typeof expression.label === "string") &&
+        (expression.labelScale === undefined ||
+          (typeof expression.labelScale === "number" &&
+            Number.isFinite(expression.labelScale) &&
+            expression.labelScale > 0)) &&
+        (expression.labelOrientation === undefined ||
+          (typeof expression.labelOrientation === "string" &&
+            labelOrientations.includes(expression.labelOrientation))),
     )
   ) {
     return false;
+  }
+  if (value.settings !== undefined) {
+    const settings = value.settings;
+    const arrowModes = ["NONE", "POSITIVE", "BOTH"];
+    if (
+      !isRecord(settings) ||
+      (settings.xAxisArrowMode !== undefined &&
+        (typeof settings.xAxisArrowMode !== "string" ||
+          !arrowModes.includes(settings.xAxisArrowMode))) ||
+      (settings.yAxisArrowMode !== undefined &&
+        (typeof settings.yAxisArrowMode !== "string" ||
+          !arrowModes.includes(settings.yAxisArrowMode))) ||
+      (settings.xAxisLabel !== undefined && typeof settings.xAxisLabel !== "string") ||
+      (settings.yAxisLabel !== undefined && typeof settings.yAxisLabel !== "string") ||
+      (settings.degreeMode !== undefined && typeof settings.degreeMode !== "boolean")
+    ) {
+      return false;
+    }
   }
   if (value.bounds === undefined) return true;
   const bounds = value.bounds;
@@ -169,11 +485,46 @@ function isNativeDslSampleResult(value: unknown): value is NativeDslSampleResult
       (sample) =>
         isRecord(sample) &&
         typeof sample.id === "string" &&
+        (sample.independentVariable === "x" || sample.independentVariable === "y") &&
         Array.isArray(sample.values) &&
         sample.values.every(
           (number) => number === null || (typeof number === "number" && Number.isFinite(number)),
         ),
-    )
+    ) &&
+    (value.paths === undefined ||
+      (Array.isArray(value.paths) &&
+        value.paths.every(
+          (path) =>
+            isRecord(path) &&
+            typeof path.id === "string" &&
+            (path.kind === "parametric" || path.kind === "polar") &&
+            Array.isArray(path.points) &&
+            path.points.every(
+              (point) =>
+                point === null ||
+                (isRecord(point) &&
+                  typeof point.x === "number" &&
+                  Number.isFinite(point.x) &&
+                  typeof point.y === "number" &&
+                  Number.isFinite(point.y)),
+            ),
+        ))) &&
+    (value.surfaces === undefined ||
+      (Array.isArray(value.surfaces) &&
+        value.surfaces.every(
+          (surface) =>
+            isRecord(surface) &&
+            typeof surface.id === "string" &&
+            Array.isArray(surface.xValues) &&
+            surface.xValues.every((number) => typeof number === "number" && Number.isFinite(number)) &&
+            Array.isArray(surface.yValues) &&
+            surface.yValues.every((number) => typeof number === "number" && Number.isFinite(number)) &&
+            Array.isArray(surface.zValues) &&
+            surface.zValues.length === surface.xValues.length * surface.yValues.length &&
+            surface.zValues.every(
+              (number) => number === null || (typeof number === "number" && Number.isFinite(number)),
+            ),
+        )))
   );
 }
 
@@ -206,13 +557,119 @@ export async function loadEngine(url: string): Promise<WasmEngine> {
     !(exports.memory instanceof WebAssembly.Memory) ||
     typeof exports.alloc !== "function" ||
     typeof exports.dealloc !== "function" ||
+    typeof exports.analyze_expression !== "function" ||
+    typeof exports.analyze_3d_expression !== "function" ||
     typeof exports.compile_dsl !== "function" ||
     typeof exports.sample_dsl !== "function" ||
+    typeof exports.sample_surface !== "function" ||
     typeof exports.sample !== "function"
   ) {
     throw new Error("The math engine exports are incomplete.");
   }
   return exports as WasmEngine;
+}
+
+export function analyzeExpression(
+  engine: WasmEngine,
+  expression: string,
+): { independentVariable: "x" | "y"; variables: string[] } {
+  const encoded = new TextEncoder().encode(expression);
+  const expressionPointer = engine.alloc(encoded.length);
+  let resultPointer = 0;
+  let resultByteLength: number | undefined;
+
+  try {
+    new Uint8Array(engine.memory.buffer, expressionPointer, encoded.length).set(encoded);
+    resultPointer = engine.analyze_expression(expressionPointer, encoded.length);
+    if (!resultPointer) {
+      throw new Error("The Rust math engine could not analyze the expression.");
+    }
+    const dataView = new DataView(engine.memory.buffer, resultPointer, 4);
+    const jsonLength = dataView.getUint32(0, true);
+    resultByteLength = jsonLength + 4;
+    if (resultByteLength > engine.memory.buffer.byteLength - resultPointer) {
+      throw new Error("The Rust math engine returned an invalid expression analysis.");
+    }
+    const bytes = new Uint8Array(engine.memory.buffer, resultPointer + 4, jsonLength);
+    const decoded: unknown = JSON.parse(new TextDecoder().decode(bytes));
+    if (
+      !isRecord(decoded) ||
+      decoded.ok !== true ||
+      (decoded.independentVariable !== "x" && decoded.independentVariable !== "y") ||
+      !Array.isArray(decoded.variables) ||
+      !decoded.variables.every((name) => typeof name === "string")
+    ) {
+      throw new Error("This expression is incomplete or not supported yet.");
+    }
+    return {
+      independentVariable: decoded.independentVariable,
+      variables: decoded.variables,
+    };
+  } finally {
+    if (resultPointer && resultByteLength !== undefined) {
+      engine.dealloc(resultPointer, resultByteLength);
+    }
+    engine.dealloc(expressionPointer, encoded.length);
+  }
+}
+
+export function analyze3DExpression(
+  engine: WasmEngine,
+  expression: string,
+): {
+  kind: "curve" | "surface";
+  independentVariable?: "x" | "y";
+  variables: string[];
+} {
+  const encoded = new TextEncoder().encode(expression);
+  const expressionPointer = engine.alloc(encoded.length);
+  let resultPointer = 0;
+  let resultByteLength: number | undefined;
+
+  try {
+    new Uint8Array(engine.memory.buffer, expressionPointer, encoded.length).set(encoded);
+    resultPointer = engine.analyze_3d_expression(expressionPointer, encoded.length);
+    if (!resultPointer) {
+      throw new Error("The Rust math engine could not analyze the expression.");
+    }
+    const dataView = new DataView(engine.memory.buffer, resultPointer, 4);
+    const jsonLength = dataView.getUint32(0, true);
+    resultByteLength = jsonLength + 4;
+    if (resultByteLength > engine.memory.buffer.byteLength - resultPointer) {
+      throw new Error("The Rust math engine returned an invalid expression analysis.");
+    }
+    const bytes = new Uint8Array(engine.memory.buffer, resultPointer + 4, jsonLength);
+    const decoded: unknown = JSON.parse(new TextDecoder().decode(bytes));
+    if (
+      !isRecord(decoded) ||
+      decoded.ok !== true ||
+      (decoded.kind !== "surface" && decoded.kind !== "curve") ||
+      (decoded.kind === "curve" &&
+        decoded.independentVariable !== "x" &&
+        decoded.independentVariable !== "y") ||
+      (decoded.kind === "surface" &&
+        decoded.independentVariable !== undefined &&
+        decoded.independentVariable !== null) ||
+      !Array.isArray(decoded.variables) ||
+      !decoded.variables.every((name) => typeof name === "string")
+    ) {
+      throw new Error("This expression is incomplete or not supported yet.");
+    }
+    const independentVariable =
+      decoded.independentVariable === "x" || decoded.independentVariable === "y"
+        ? decoded.independentVariable
+        : undefined;
+    return {
+      kind: decoded.kind,
+      independentVariable,
+      variables: decoded.variables,
+    };
+  } finally {
+    if (resultPointer && resultByteLength !== undefined) {
+      engine.dealloc(resultPointer, resultByteLength);
+    }
+    engine.dealloc(expressionPointer, encoded.length);
+  }
 }
 
 export function compileDesmosDsl(
@@ -252,20 +709,46 @@ export function sampleDesmosDsl(
   source: string,
   xMin: number,
   xMax: number,
+  yMin: number,
+  yMax: number,
   sampleCount: number,
+  sliderValues: Record<string, number> = {},
+  useDocumentBounds = true,
+  options: {
+    is3d?: boolean;
+    xLogScale?: boolean;
+    yLogScale?: boolean;
+    zLogScale?: boolean;
+    plane?: "xy" | "xz" | "yz";
+  } = {},
 ): NativeDslSampleResult {
   const encoded = new TextEncoder().encode(source);
+  const encodedVariables = new TextEncoder().encode(JSON.stringify(sliderValues));
   const sourcePointer = engine.alloc(encoded.length);
+  const variablesPointer = engine.alloc(encodedVariables.length);
   let resultPointer = 0;
   let resultByteLength: number | undefined;
 
   try {
     new Uint8Array(engine.memory.buffer, sourcePointer, encoded.length).set(encoded);
+    new Uint8Array(engine.memory.buffer, variablesPointer, encodedVariables.length).set(
+      encodedVariables,
+    );
     resultPointer = engine.sample_dsl(
       sourcePointer,
       encoded.length,
       xMin,
       xMax,
+      yMin,
+      yMax,
+      variablesPointer,
+      encodedVariables.length,
+      useDocumentBounds ? 1 : 0,
+      options.is3d ? 1 : 0,
+      options.xLogScale ? 1 : 0,
+      options.yLogScale ? 1 : 0,
+      options.zLogScale ? 1 : 0,
+      options.plane === "xz" ? 1 : options.plane === "yz" ? 2 : 0,
       sampleCount,
     );
     if (!resultPointer) {
@@ -288,6 +771,7 @@ export function sampleDesmosDsl(
       engine.dealloc(resultPointer, resultByteLength);
     }
     engine.dealloc(sourcePointer, encoded.length);
+    engine.dealloc(variablesPointer, encodedVariables.length);
   }
 }
 
@@ -296,10 +780,17 @@ export function sampleExpression(
   expression: string,
   xMin: number,
   xMax: number,
+  yMin: number,
+  yMax: number,
   sampleCount: number,
-): Float64Array {
+  sliderValues: Record<string, number> = {},
+  xLogScale = false,
+  yLogScale = false,
+): { values: Float64Array; independentVariable: "x" | "y" } {
   const encoded = new TextEncoder().encode(expression);
+  const encodedVariables = new TextEncoder().encode(JSON.stringify(sliderValues));
   const expressionPointer = engine.alloc(encoded.length);
+  const variablesPointer = engine.alloc(encodedVariables.length);
   const outputByteLength = sampleCount * Float64Array.BYTES_PER_ELEMENT;
   const outputAllocationLength = outputByteLength + Float64Array.BYTES_PER_ELEMENT - 1;
   const outputAllocation = engine.alloc(outputAllocationLength);
@@ -308,24 +799,101 @@ export function sampleExpression(
 
   try {
     new Uint8Array(engine.memory.buffer, expressionPointer, encoded.length).set(encoded);
+    new Uint8Array(engine.memory.buffer, variablesPointer, encodedVariables.length).set(
+      encodedVariables,
+    );
     const errorCode = engine.sample(
       expressionPointer,
       encoded.length,
       xMin,
       xMax,
+      yMin,
+      yMax,
+      variablesPointer,
+      encodedVariables.length,
+      xLogScale ? 1 : 0,
+      yLogScale ? 1 : 0,
       outputPointer,
       sampleCount,
+    );
+    if (errorCode !== 0 && errorCode !== 4) {
+      throw new Error(
+        errorCode === 3
+          ? "The graph range is invalid."
+          : errorCode === 5
+            ? "Slider values must be finite numbers."
+          : "This expression is incomplete or not supported yet.",
+      );
+    }
+    return {
+      values: new Float64Array(engine.memory.buffer, outputPointer, sampleCount).slice(),
+      independentVariable: errorCode === 4 ? "y" : "x",
+    };
+  } finally {
+    engine.dealloc(outputAllocation, outputAllocationLength);
+    engine.dealloc(variablesPointer, encodedVariables.length);
+    engine.dealloc(expressionPointer, encoded.length);
+  }
+}
+
+export function sampleSurface(
+  engine: WasmEngine,
+  expression: string,
+  xMin: number,
+  xMax: number,
+  yMin: number,
+  yMax: number,
+  columns: number,
+  rows: number,
+  sliderValues: Record<string, number> = {},
+  xLogScale = false,
+  yLogScale = false,
+): Float64Array {
+  const encoded = new TextEncoder().encode(expression);
+  const encodedVariables = new TextEncoder().encode(JSON.stringify(sliderValues));
+  const expressionPointer = engine.alloc(encoded.length);
+  const variablesPointer = engine.alloc(encodedVariables.length);
+  const sampleCount = columns * rows;
+  const outputByteLength = sampleCount * Float64Array.BYTES_PER_ELEMENT;
+  const outputAllocationLength = outputByteLength + Float64Array.BYTES_PER_ELEMENT - 1;
+  const outputAllocation = engine.alloc(outputAllocationLength);
+  const outputPointer =
+    Math.ceil(outputAllocation / Float64Array.BYTES_PER_ELEMENT) *
+    Float64Array.BYTES_PER_ELEMENT;
+
+  try {
+    new Uint8Array(engine.memory.buffer, expressionPointer, encoded.length).set(encoded);
+    new Uint8Array(engine.memory.buffer, variablesPointer, encodedVariables.length).set(
+      encodedVariables,
+    );
+    const errorCode = engine.sample_surface(
+      expressionPointer,
+      encoded.length,
+      xMin,
+      xMax,
+      yMin,
+      yMax,
+      variablesPointer,
+      encodedVariables.length,
+      xLogScale ? 1 : 0,
+      yLogScale ? 1 : 0,
+      outputPointer,
+      columns,
+      rows,
     );
     if (errorCode !== 0) {
       throw new Error(
         errorCode === 3
-          ? "The graph range is invalid."
-          : "This expression is incomplete or not supported yet.",
+          ? "The surface range is invalid."
+          : errorCode === 5
+            ? "Slider values must be finite numbers."
+            : "This surface is incomplete or not supported yet.",
       );
     }
     return new Float64Array(engine.memory.buffer, outputPointer, sampleCount).slice();
   } finally {
     engine.dealloc(outputAllocation, outputAllocationLength);
+    engine.dealloc(variablesPointer, encodedVariables.length);
     engine.dealloc(expressionPointer, encoded.length);
   }
 }

@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const MAX_SOURCE_BYTES: usize = 65_536;
 const RESERVED_ID_PREFIX: &str = "auto_";
+const MAX_NATIVE_TABLE_ROWS: usize = 4_096;
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -56,10 +57,149 @@ pub struct NativeGraphExpression {
     pub id: String,
     pub latex: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub curve_kind: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub domain: Option<NativeCurveDomain>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x_domain: Option<NativeCurveDomain>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub y_domain: Option<NativeCurveDomain>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub z_domain: Option<NativeCurveDomain>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plane: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub independent_variable: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variable_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub initial_value: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slider_bounds: Option<NativeSliderBounds>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_width: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_style: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_opacity: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub point: Option<NativePoint>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vector: Option<NativePoint>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transformed_vector: Option<NativePoint>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub table_columns: Option<Vec<NativeTableColumn>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub table_series: Option<Vec<NativeTableSeries>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub point_style: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub point_size: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub point_opacity: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_label: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label_scale: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label_orientation: Option<String>,
     pub visible: bool,
     #[serde(skip)]
-    ast: super::Expr,
+    ast: Option<super::Expr>,
+    #[serde(skip)]
+    parametric_ast: Option<(super::Expr, super::Expr)>,
+    #[serde(skip)]
+    polar_ast: Option<super::Expr>,
+    #[serde(skip)]
+    vector_ast: Option<(super::Expr, super::Expr)>,
+    #[serde(skip)]
+    matrix_ast: Option<[super::Expr; 4]>,
+    #[serde(skip)]
+    surface_ast: Option<super::Expr>,
+    #[serde(skip)]
+    line: usize,
+    #[serde(skip)]
+    col: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeSliderBounds {
+    pub min: f64,
+    pub max: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct NativePoint {
+    pub x: f64,
+    pub y: f64,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeCurveDomain {
+    pub min: f64,
+    pub max: f64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeTableColumn {
+    pub latex: String,
+    pub values: Vec<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    pub visible: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub points: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lines: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_width: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_style: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_opacity: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub point_style: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub point_size: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub point_opacity: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeTableSeries {
+    pub x_label: String,
+    pub y_label: String,
+    pub points: Vec<NativePoint>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    pub visible: bool,
+    pub show_points: bool,
+    pub show_lines: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_width: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_style: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_opacity: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub point_style: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub point_size: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub point_opacity: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -67,7 +207,24 @@ pub struct NativeGraphExpression {
 pub struct NativeGraphDocument {
     pub expressions: Vec<NativeGraphExpression>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub settings: Option<NativeGraphSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub bounds: Option<Bounds>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeGraphSettings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x_axis_arrow_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub y_axis_arrow_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x_axis_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub y_axis_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub degree_mode: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -83,7 +240,25 @@ pub struct NativeCompileResult {
 #[serde(rename_all = "camelCase")]
 pub struct NativeSample {
     pub id: String,
+    pub independent_variable: &'static str,
     pub values: Vec<Option<f64>>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativePathSample {
+    pub id: String,
+    pub kind: &'static str,
+    pub points: Vec<Option<NativePoint>>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeSurfaceSample {
+    pub id: String,
+    pub x_values: Vec<f64>,
+    pub y_values: Vec<f64>,
+    pub z_values: Vec<Option<f64>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -93,7 +268,21 @@ pub struct NativeSampleResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output: Option<NativeGraphDocument>,
     pub samples: Vec<NativeSample>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<NativePathSample>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub surfaces: Vec<NativeSurfaceSample>,
     pub diagnostics: Vec<Diagnostic>,
+}
+
+pub struct NativeSampleOptions<'a> {
+    pub variable_overrides: &'a HashMap<String, f64>,
+    pub use_document_bounds: bool,
+    pub is_3d: bool,
+    pub plane: &'a str,
+    pub x_log_scale: bool,
+    pub y_log_scale: bool,
+    pub z_log_scale: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -355,10 +544,17 @@ fn parse_attributes(
             "pointStyle",
             "pointSize",
             "pointOpacity",
+            "vector",
+            "complex",
+            "matrix",
             "fill",
             "fillOpacity",
             "parametricDomain",
             "polarDomain",
+            "xDomain",
+            "yDomain",
+            "zDomain",
+            "plane",
             "secret",
             "folder",
             "use",
@@ -616,6 +812,402 @@ fn string_value(value: &Value) -> Option<&str> {
     value.as_str()
 }
 
+fn parse_native_variable_definition(source: &str) -> Option<(String, super::Expr)> {
+    let (name, value) = source.split_once('=')?;
+    let name = name.trim();
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '_')
+        || !name.chars().next()?.is_ascii_alphabetic()
+        || matches!(name, "x" | "y")
+    {
+        return None;
+    }
+    let expression = super::compile(value.trim()).ok()?;
+    Some((name.to_ascii_lowercase(), expression))
+}
+
+fn parse_native_slider_bounds(value: &Value, degree_mode: bool) -> Option<NativeSliderBounds> {
+    let value = value.as_object()?;
+    let parse_bound = |key: &str| {
+        let source = value.get(key)?.as_str()?;
+        let expression = super::compile(source).ok()?;
+        let mut variables = HashSet::new();
+        expression.referenced_variables(&mut variables);
+        if !variables.is_empty() || expression.variable_usage() != (false, false) {
+            return None;
+        }
+        let value = expression.evaluate_with_angle_mode(0.0, degree_mode);
+        value.is_finite().then_some(value)
+    };
+    let min = parse_bound("min")?;
+    let max = parse_bound("max")?;
+    let step = if value.contains_key("step") {
+        Some(parse_bound("step")?)
+    } else {
+        None
+    };
+    if min >= max || step.is_some_and(|step| step <= 0.0) {
+        return None;
+    }
+    Some(NativeSliderBounds { min, max, step })
+}
+
+fn parse_native_point(source: &str, degree_mode: bool) -> Option<NativePoint> {
+    let source = source.trim();
+    let tuple = if let Some((id, body)) = source.split_once('=') {
+        if !valid_id(id.trim()) {
+            return None;
+        }
+        body.trim()
+    } else {
+        source
+    };
+    let coordinates = tuple
+        .strip_prefix(r"\left(")
+        .and_then(|value| value.strip_suffix(r"\right)"))
+        .or_else(|| {
+            tuple
+                .strip_prefix('(')
+                .and_then(|value| value.strip_suffix(')'))
+        })?;
+    let values = split_top_level(coordinates, ',')?;
+    if values.len() != 2 {
+        return None;
+    }
+    let x = super::compile(values[0]).ok()?;
+    let y = super::compile(values[1]).ok()?;
+    let mut variables = HashSet::new();
+    x.referenced_variables(&mut variables);
+    y.referenced_variables(&mut variables);
+    if x.variable_usage() != (false, false)
+        || y.variable_usage() != (false, false)
+        || !variables.is_empty()
+    {
+        return None;
+    }
+    let x = x.evaluate_with_angle_mode(0.0, degree_mode);
+    let y = y.evaluate_with_angle_mode(0.0, degree_mode);
+    (x.is_finite() && y.is_finite()).then_some(NativePoint { x, y })
+}
+
+fn parse_native_constant(source: &str, degree_mode: bool) -> Option<f64> {
+    let expression = super::compile(source.trim()).ok()?;
+    let mut variables = HashSet::new();
+    expression.referenced_variables(&mut variables);
+    if !variables.is_empty() || expression.variable_usage() != (false, false) {
+        return None;
+    }
+    let value = expression.evaluate_with_angle_mode(0.0, degree_mode);
+    value.is_finite().then_some(value)
+}
+
+fn parse_native_domain(value: &Value, degree_mode: bool) -> Option<NativeCurveDomain> {
+    let value = value.as_object()?;
+    let min = value
+        .get("min")?
+        .as_str()
+        .and_then(|value| parse_native_constant(value, degree_mode))?;
+    let max = value
+        .get("max")?
+        .as_str()
+        .and_then(|value| parse_native_constant(value, degree_mode))?;
+    (min < max).then_some(NativeCurveDomain { min, max })
+}
+
+fn native_tuple_body(source: &str) -> Option<&str> {
+    let source = source.trim();
+    let tuple = if let Some((id, body)) = source.split_once('=') {
+        if !valid_id(id.trim()) {
+            return None;
+        }
+        body.trim()
+    } else {
+        source
+    };
+    tuple
+        .strip_prefix(r"\left(")
+        .and_then(|value| value.strip_suffix(r"\right)"))
+        .or_else(|| {
+            tuple
+                .strip_prefix('(')
+                .and_then(|value| value.strip_suffix(')'))
+        })
+}
+
+fn parse_native_parametric(source: &str) -> Option<(super::Expr, super::Expr)> {
+    let coordinates = split_top_level(native_tuple_body(source)?, ',')?;
+    if coordinates.len() != 2 {
+        return None;
+    }
+    let x = super::compile(coordinates[0]).ok()?;
+    let y = super::compile(coordinates[1]).ok()?;
+    if x.variable_usage() != (false, false) || y.variable_usage() != (false, false) {
+        return None;
+    }
+    Some((x, y))
+}
+
+fn parse_native_matrix(value: &Value) -> Option<[super::Expr; 4]> {
+    let entries = value.as_array()?;
+    if entries.len() != 4 {
+        return None;
+    }
+    let expressions: Vec<_> = entries
+        .iter()
+        .map(|entry| super::compile(entry.as_str()?).ok())
+        .collect::<Option<_>>()?;
+    if expressions
+        .iter()
+        .any(|expression| expression.variable_usage() != (false, false))
+    {
+        return None;
+    }
+    expressions.try_into().ok()
+}
+
+fn parse_native_polar(source: &str) -> Option<super::Expr> {
+    let (name, body) = source.split_once('=')?;
+    if name.trim() != "r" {
+        return None;
+    }
+    let expression = super::compile(body.trim()).ok()?;
+    (expression.variable_usage() == (false, false)).then_some(expression)
+}
+
+fn parse_native_table_axis(source: &str) -> Option<(char, String)> {
+    let normalized = source.trim().replace("_{", "_").replace('}', "");
+    let (axis, suffix) = normalized
+        .split_once('_')
+        .map_or((normalized.as_str(), ""), |(axis, suffix)| (axis, suffix));
+    let mut axis_chars = axis.chars();
+    let axis = axis_chars.next()?;
+    if axis_chars.next().is_some() || !matches!(axis, 'x' | 'y') {
+        return None;
+    }
+    if !suffix.is_empty()
+        && !suffix
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    Some((axis, suffix.to_string()))
+}
+
+fn compile_native_table(
+    expression: &Value,
+    id: &str,
+    line: usize,
+    col: usize,
+    degree_mode: bool,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<(Vec<NativeTableColumn>, Vec<NativeTableSeries>)> {
+    let table_error = |diagnostics: &mut Vec<Diagnostic>, code: &str, message: String| {
+        diagnostics.push(diagnostic(
+            "error",
+            code,
+            message,
+            line,
+            col,
+            Some(id),
+            Some("columns"),
+        ));
+    };
+    let Some(raw_columns) = expression.get("columns").and_then(Value::as_array) else {
+        table_error(
+            diagnostics,
+            "E_NATIVE_TABLE_COLUMNS",
+            "The table has no readable columns.".to_string(),
+        );
+        return None;
+    };
+
+    let mut columns = Vec::with_capacity(raw_columns.len());
+    for raw_column in raw_columns {
+        let Some(latex) = raw_column.get("latex").and_then(Value::as_str) else {
+            table_error(
+                diagnostics,
+                "E_NATIVE_TABLE_COLUMN",
+                "Every table column needs an x_n or y_n label.".to_string(),
+            );
+            return None;
+        };
+        let Some(raw_values) = raw_column.get("values").and_then(Value::as_array) else {
+            table_error(
+                diagnostics,
+                "E_NATIVE_TABLE_VALUES",
+                format!("Table column '{latex}' needs numeric values."),
+            );
+            return None;
+        };
+        if raw_values.is_empty() || raw_values.len() > MAX_NATIVE_TABLE_ROWS {
+            table_error(
+                diagnostics,
+                "E_NATIVE_TABLE_SIZE",
+                format!("Table columns must contain between 1 and {MAX_NATIVE_TABLE_ROWS} values."),
+            );
+            return None;
+        }
+        let values = raw_values
+            .iter()
+            .map(|value| {
+                value
+                    .as_str()
+                    .and_then(|source| parse_native_constant(source, degree_mode))
+            })
+            .collect::<Option<Vec<_>>>();
+        let Some(values) = values else {
+            table_error(
+                diagnostics,
+                "E_NATIVE_TABLE_VALUES",
+                format!("Table column '{latex}' contains a non-numeric or non-finite value."),
+            );
+            return None;
+        };
+        if parse_native_table_axis(latex).is_none() {
+            table_error(
+                diagnostics,
+                "E_NATIVE_TABLE_COLUMN",
+                format!("Table column '{latex}' must be labeled x, y, x_n, or y_n."),
+            );
+            return None;
+        }
+        if raw_column.get("dragMode").is_some() {
+            diagnostics.push(diagnostic(
+                "warning",
+                "W_NATIVE_TABLE_DRAG_UNSUPPORTED",
+                "The native renderer does not support draggable table points.",
+                line,
+                col,
+                Some(id),
+                Some("dragMode"),
+            ));
+        }
+        columns.push(NativeTableColumn {
+            latex: latex.to_string(),
+            values,
+            color: raw_column
+                .get("color")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            visible: raw_column.get("hidden") != Some(&Value::Bool(true)),
+            points: raw_column.get("points").and_then(Value::as_bool),
+            lines: raw_column.get("lines").and_then(Value::as_bool),
+            line_width: raw_column.get("lineWidth").and_then(Value::as_f64),
+            line_style: raw_column
+                .get("lineStyle")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            line_opacity: raw_column.get("lineOpacity").and_then(Value::as_f64),
+            point_style: raw_column
+                .get("pointStyle")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            point_size: raw_column.get("pointSize").and_then(Value::as_f64),
+            point_opacity: raw_column.get("pointOpacity").and_then(Value::as_f64),
+        });
+    }
+
+    let mut x_columns = BTreeMap::<String, usize>::new();
+    let mut y_columns = BTreeMap::<String, usize>::new();
+    for (index, column) in columns.iter().enumerate() {
+        let (axis, suffix) = parse_native_table_axis(&column.latex)?;
+        let targets = if axis == 'x' {
+            &mut x_columns
+        } else {
+            &mut y_columns
+        };
+        if targets.insert(suffix.clone(), index).is_some() {
+            table_error(
+                diagnostics,
+                "E_NATIVE_TABLE_DUPLICATE_AXIS",
+                format!("Table contains more than one '{axis}_{suffix}' column."),
+            );
+            return None;
+        }
+    }
+
+    let mut series = Vec::new();
+    for (suffix, x_index) in x_columns {
+        let Some(y_index) = y_columns.remove(&suffix) else {
+            table_error(
+                diagnostics,
+                "E_NATIVE_TABLE_PAIR",
+                format!("Table x column '{suffix}' has no matching y column."),
+            );
+            return None;
+        };
+        let x_column = &columns[x_index];
+        let y_column = &columns[y_index];
+        if x_column.values.len() != y_column.values.len() {
+            table_error(
+                diagnostics,
+                "E_NATIVE_TABLE_LENGTH",
+                format!(
+                    "Table columns '{}' and '{}' must have the same number of values.",
+                    x_column.latex, y_column.latex
+                ),
+            );
+            return None;
+        }
+        let points = x_column
+            .values
+            .iter()
+            .zip(&y_column.values)
+            .map(|(&x, &y)| NativePoint { x, y })
+            .collect();
+        series.push(NativeTableSeries {
+            x_label: x_column.latex.clone(),
+            y_label: y_column.latex.clone(),
+            points,
+            color: y_column
+                .color
+                .clone()
+                .or_else(|| x_column.color.clone())
+                .or_else(|| {
+                    expression
+                        .get("color")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                }),
+            visible: x_column.visible && y_column.visible,
+            show_points: y_column.points.or(x_column.points).unwrap_or(true),
+            show_lines: y_column.lines.or(x_column.lines).unwrap_or(false),
+            line_width: y_column.line_width.or(x_column.line_width),
+            line_style: y_column
+                .line_style
+                .clone()
+                .or_else(|| x_column.line_style.clone()),
+            line_opacity: y_column.line_opacity.or(x_column.line_opacity),
+            point_style: y_column
+                .point_style
+                .clone()
+                .or_else(|| x_column.point_style.clone()),
+            point_size: y_column.point_size.or(x_column.point_size),
+            point_opacity: y_column.point_opacity.or(x_column.point_opacity),
+        });
+    }
+    if let Some(suffix) = y_columns.keys().next() {
+        table_error(
+            diagnostics,
+            "E_NATIVE_TABLE_PAIR",
+            format!("Table y column '{suffix}' has no matching x column."),
+        );
+        return None;
+    }
+    if series.is_empty() {
+        table_error(
+            diagnostics,
+            "E_NATIVE_TABLE_PAIR",
+            "A table needs at least one matching x/y column pair.".to_string(),
+        );
+        return None;
+    }
+    Some((columns, series))
+}
+
 fn set_expression_attribute(
     target: &mut Map<String, Value>,
     attr: &Attribute,
@@ -652,7 +1244,7 @@ fn set_expression_attribute(
         );
         return;
     }
-    if ["hidden", "secret", "showLabel"].contains(&key) {
+    if ["hidden", "secret", "showLabel", "vector", "complex"].contains(&key) {
         if let Some(value) = bool_value(value) {
             target.insert(key.to_string(), Value::Bool(value));
         } else {
@@ -704,7 +1296,17 @@ fn set_expression_attribute(
         }
         return;
     }
-    if key == "slider" || key == "parametricDomain" || key == "polarDomain" {
+    if [
+        "slider",
+        "parametricDomain",
+        "polarDomain",
+        "xDomain",
+        "yDomain",
+        "zDomain",
+        "matrix",
+    ]
+    .contains(&key)
+    {
         let Some(raw) = string_value(value) else {
             error(
                 diagnostics,
@@ -722,7 +1324,8 @@ fn set_expression_attribute(
             return;
         };
         if (key == "slider" && !(2..=3).contains(&values.len()))
-            || (key != "slider" && values.len() != 2)
+            || (key == "matrix" && values.len() != 4)
+            || (key != "slider" && key != "matrix" && values.len() != 2)
         {
             error(
                 diagnostics,
@@ -739,6 +1342,8 @@ fn set_expression_attribute(
                 bounds.insert("step".to_string(), json!(step));
             }
             Value::Object(bounds)
+        } else if key == "matrix" {
+            Value::Array(values.into_iter().map(Value::String).collect())
         } else {
             json!({ "min": values[0], "max": values[1] })
         };
@@ -784,6 +1389,7 @@ fn set_expression_attribute(
             ("left", "LEFT"),
             ("right", "RIGHT"),
         ]),
+        "plane" => Some(&[("xy", "xy"), ("xz", "xz"), ("yz", "yz")]),
         _ => None,
     };
     if let Some(values) = enum_map {
@@ -1664,6 +2270,13 @@ pub fn compile_desmos_dsl(source: &str) -> CompileResult {
 }
 
 pub fn compile_native_desmos_dsl(source: &str) -> NativeCompileResult {
+    compile_native_desmos_dsl_with_mode(source, false)
+}
+
+pub fn compile_native_desmos_dsl_with_mode(
+    source: &str,
+    is_3d: bool,
+) -> NativeCompileResult {
     let parsed = compile_desmos_dsl(source);
     let Some(document) = parsed.output else {
         return NativeCompileResult {
@@ -1674,22 +2287,158 @@ pub fn compile_native_desmos_dsl(source: &str) -> NativeCompileResult {
     };
 
     let mut diagnostics = parsed.diagnostics;
+    let degree_mode = document
+        .settings
+        .as_ref()
+        .and_then(|settings| settings.get("degreeMode"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let mut expressions = Vec::new();
     for expression in &document.expressions {
         let Some(id) = expression.get("id").and_then(Value::as_str) else {
             continue;
         };
         let (line, col) = document.locations.get(id).copied().unwrap_or((1, 1));
-        if expression.get("type").is_some() {
-            diagnostics.push(diagnostic(
-                "error",
-                "E_NATIVE_UNSUPPORTED",
-                "The native renderer currently supports explicit function expressions only.",
-                line,
-                col,
-                Some(id),
-                None,
-            ));
+        if let Some(expression_type) = expression.get("type").and_then(Value::as_str) {
+            match expression_type {
+                "text" => {
+                    let Some(text) = expression.get("text").and_then(Value::as_str) else {
+                        diagnostics.push(diagnostic(
+                            "error",
+                            "E_NATIVE_NOTE",
+                            "A note is missing its plain-text content.",
+                            line,
+                            col,
+                            Some(id),
+                            Some("text"),
+                        ));
+                        continue;
+                    };
+                    expressions.push(NativeGraphExpression {
+                        id: id.to_string(),
+                        latex: String::new(),
+                        curve_kind: None,
+                        domain: None,
+                        x_domain: None,
+                        y_domain: None,
+                        z_domain: None,
+                        plane: expression
+                            .get("plane")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        independent_variable: None,
+                        variable_name: None,
+                        initial_value: None,
+                        slider_bounds: None,
+                        color: None,
+                        line_width: None,
+                        line_style: None,
+                        line_opacity: None,
+                        point: None,
+                        vector: None,
+                        transformed_vector: None,
+                        text: Some(text.to_string()),
+                        table_columns: None,
+                        table_series: None,
+                        point_style: None,
+                        point_size: None,
+                        point_opacity: None,
+                        show_label: None,
+                        label: None,
+                        label_scale: None,
+                        label_orientation: None,
+                        visible: true,
+                        ast: None,
+                        parametric_ast: None,
+                        polar_ast: None,
+                        vector_ast: None,
+                        matrix_ast: None,
+                        surface_ast: None,
+                        line,
+                        col,
+                    });
+                }
+                "table" => {
+                    let Some((table_columns, table_series)) = compile_native_table(
+                        expression,
+                        id,
+                        line,
+                        col,
+                        degree_mode,
+                        &mut diagnostics,
+                    ) else {
+                        continue;
+                    };
+                    if !is_3d && expression.get("plane").is_some() {
+                        diagnostics.push(diagnostic(
+                            "warning",
+                            "W_NATIVE_3D_PLANE",
+                            "The 'plane' attribute is applied only in 3D mode.",
+                            line,
+                            col,
+                            Some(id),
+                            Some("plane"),
+                        ));
+                    }
+                    expressions.push(NativeGraphExpression {
+                        id: id.to_string(),
+                        latex: String::new(),
+                        curve_kind: None,
+                        domain: None,
+                        x_domain: None,
+                        y_domain: None,
+                        z_domain: None,
+                        plane: expression
+                            .get("plane")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        independent_variable: None,
+                        variable_name: None,
+                        initial_value: None,
+                        slider_bounds: None,
+                        color: expression
+                            .get("color")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        line_width: None,
+                        line_style: None,
+                        line_opacity: None,
+                        point: None,
+                        vector: None,
+                        transformed_vector: None,
+                        text: None,
+                        table_columns: Some(table_columns),
+                        table_series: Some(table_series),
+                        point_style: None,
+                        point_size: None,
+                        point_opacity: None,
+                        show_label: None,
+                        label: None,
+                        label_scale: None,
+                        label_orientation: None,
+                        visible: expression.get("hidden") != Some(&Value::Bool(true)),
+                        ast: None,
+                        parametric_ast: None,
+                        polar_ast: None,
+                        vector_ast: None,
+                        matrix_ast: None,
+                        surface_ast: None,
+                        line,
+                        col,
+                    });
+                }
+                unsupported_type => diagnostics.push(diagnostic(
+                    "error",
+                    "E_NATIVE_UNSUPPORTED",
+                    format!(
+                        "The native renderer does not support '{unsupported_type}' expressions."
+                    ),
+                    line,
+                    col,
+                    Some(id),
+                    Some("type"),
+                )),
+            }
             continue;
         }
         let Some(latex) = expression.get("latex").and_then(Value::as_str) else {
@@ -1704,13 +2453,22 @@ pub fn compile_native_desmos_dsl(source: &str) -> NativeCompileResult {
             ));
             continue;
         };
-        let ast = match super::compile(latex) {
-            Ok(ast) => ast,
-            Err(_) => {
+        let is_surface = latex
+            .split_once('=')
+            .is_some_and(|(left, _)| left.trim() == "z")
+            && expression.get("vector") != Some(&Value::Bool(true))
+            && expression.get("complex") != Some(&Value::Bool(true))
+            && (["xDomain", "yDomain", "zDomain"]
+                .iter()
+                .any(|key| expression.get(key).is_some())
+                || super::compile_surface(latex)
+                    .map_or(false, |ast| ast.variable_usage() != (false, false)));
+        if is_surface {
+            if !is_3d {
                 diagnostics.push(diagnostic(
                     "error",
-                    "E_NATIVE_EXPRESSION",
-                    "This expression is not supported by the native Rust evaluator yet.",
+                    "E_NATIVE_3D_MODE",
+                    "Surface expressions require 3D mode.",
                     line,
                     col,
                     Some(id),
@@ -1718,10 +2476,497 @@ pub fn compile_native_desmos_dsl(source: &str) -> NativeCompileResult {
                 ));
                 continue;
             }
+            if expression.get("vector") == Some(&Value::Bool(true))
+                || expression.get("complex") == Some(&Value::Bool(true))
+                || expression.get("matrix").is_some()
+                || expression.get("sliderBounds").is_some()
+                || expression.get("plane").is_some()
+            {
+                diagnostics.push(diagnostic(
+                    "error",
+                    "E_NATIVE_SURFACE_OPTIONS",
+                    "Surfaces cannot use vector, complex, matrix, slider, or plane attributes.",
+                    line,
+                    col,
+                    Some(id),
+                    None,
+                ));
+                continue;
+            }
+            let Ok(surface_ast) = super::compile_surface(latex) else {
+                diagnostics.push(diagnostic(
+                    "error",
+                    "E_NATIVE_SURFACE",
+                    "A surface must be written as z=f(x,y) using supported functions.",
+                    line,
+                    col,
+                    Some(id),
+                    Some("latex"),
+                ));
+                continue;
+            };
+            let parse_domain = |key: &str| {
+                expression
+                    .get(key)
+                    .and_then(|value| parse_native_domain(value, degree_mode))
+            };
+            let x_domain = parse_domain("xDomain");
+            let y_domain = parse_domain("yDomain");
+            let z_domain = parse_domain("zDomain");
+            if (expression.get("xDomain").is_some() && x_domain.is_none())
+                || (expression.get("yDomain").is_some() && y_domain.is_none())
+                || (expression.get("zDomain").is_some() && z_domain.is_none())
+            {
+                diagnostics.push(diagnostic(
+                    "error",
+                    "E_NATIVE_SURFACE_DOMAIN",
+                    "Surface domains must contain finite numeric bounds with min < max.",
+                    line,
+                    col,
+                    Some(id),
+                    Some("xDomain"),
+                ));
+                continue;
+            }
+            expressions.push(NativeGraphExpression {
+                id: id.to_string(),
+                latex: latex.to_string(),
+                curve_kind: None,
+                domain: None,
+                x_domain,
+                y_domain,
+                z_domain,
+                plane: None,
+                independent_variable: None,
+                variable_name: None,
+                initial_value: None,
+                slider_bounds: None,
+                color: expression
+                    .get("color")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                line_width: None,
+                line_style: None,
+                line_opacity: None,
+                point: None,
+                vector: None,
+                transformed_vector: None,
+                text: None,
+                table_columns: None,
+                table_series: None,
+                point_style: None,
+                point_size: None,
+                point_opacity: None,
+                show_label: None,
+                label: None,
+                label_scale: None,
+                label_orientation: None,
+                visible: expression.get("hidden") != Some(&Value::Bool(true)),
+                ast: None,
+                parametric_ast: None,
+                polar_ast: None,
+                vector_ast: None,
+                matrix_ast: None,
+                surface_ast: Some(surface_ast),
+                line,
+                col,
+            });
+            continue;
+        }
+        if ["xDomain", "yDomain", "zDomain"]
+            .iter()
+            .any(|key| expression.get(key).is_some())
+        {
+            diagnostics.push(diagnostic(
+                "error",
+                "E_NATIVE_SURFACE_DOMAIN",
+                "xDomain, yDomain, and zDomain apply only to z=f(x,y) surfaces.",
+                line,
+                col,
+                Some(id),
+                Some("xDomain"),
+            ));
+            continue;
+        }
+        if !is_3d && expression.get("plane").is_some() {
+            diagnostics.push(diagnostic(
+                "warning",
+                "W_NATIVE_3D_PLANE",
+                "The 'plane' attribute is applied only in 3D mode.",
+                line,
+                col,
+                Some(id),
+                Some("plane"),
+            ));
+        }
+        let is_vector = expression.get("vector") == Some(&Value::Bool(true));
+        let is_complex = expression.get("complex") == Some(&Value::Bool(true));
+        if is_vector && is_complex {
+            diagnostics.push(diagnostic(
+                "error",
+                "E_NATIVE_VECTOR_KIND",
+                "An expression cannot be both a vector and a complex number.",
+                line,
+                col,
+                Some(id),
+                Some("vector"),
+            ));
+            continue;
+        }
+        if expression.get("matrix").is_some() && !is_vector && !is_complex {
+            diagnostics.push(diagnostic(
+                "error",
+                "E_NATIVE_MATRIX_VECTOR",
+                "A 2×2 matrix can only be applied to a vector or complex number.",
+                line,
+                col,
+                Some(id),
+                Some("matrix"),
+            ));
+            continue;
+        }
+        if is_vector || is_complex {
+            if expression.get("sliderBounds").is_some()
+                || expression.get("parametricDomain").is_some()
+                || expression.get("polarDomain").is_some()
+            {
+                diagnostics.push(diagnostic(
+                    "error",
+                    "E_NATIVE_VECTOR_OPTIONS",
+                    "Vectors and complex numbers cannot use slider or curve-domain attributes.",
+                    line,
+                    col,
+                    Some(id),
+                    None,
+                ));
+                continue;
+            }
+            let Some(vector_ast) = parse_native_parametric(latex) else {
+                diagnostics.push(diagnostic(
+                    "error",
+                    "E_NATIVE_VECTOR",
+                    "Vectors and complex numbers must be coordinate pairs such as '\\left(2,1\\right)' and must not depend on x or y.",
+                    line,
+                    col,
+                    Some(id),
+                    Some("latex"),
+                ));
+                continue;
+            };
+            let matrix_ast = if let Some(matrix) = expression.get("matrix") {
+                let Some(matrix_ast) = parse_native_matrix(matrix) else {
+                    diagnostics.push(diagnostic(
+                        "error",
+                        "E_NATIVE_MATRIX",
+                        "A matrix must contain four finite-compatible entries in row-major order and must not depend on x or y.",
+                        line,
+                        col,
+                        Some(id),
+                        Some("matrix"),
+                    ));
+                    continue;
+                };
+                Some(matrix_ast)
+            } else {
+                None
+            };
+            expressions.push(NativeGraphExpression {
+                id: id.to_string(),
+                latex: latex.to_string(),
+                curve_kind: None,
+                domain: None,
+                x_domain: None,
+                y_domain: None,
+                z_domain: None,
+                plane: expression
+                    .get("plane")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                independent_variable: None,
+                variable_name: None,
+                initial_value: None,
+                slider_bounds: None,
+                color: expression
+                    .get("color")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                line_width: expression.get("lineWidth").and_then(Value::as_f64),
+                line_style: expression
+                    .get("lineStyle")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                line_opacity: expression.get("lineOpacity").and_then(Value::as_f64),
+                point: None,
+                vector: None,
+                transformed_vector: None,
+                text: None,
+                table_columns: None,
+                table_series: None,
+                point_style: None,
+                point_size: None,
+                point_opacity: None,
+                show_label: expression.get("showLabel").and_then(Value::as_bool),
+                label: expression
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                label_scale: expression
+                    .get("labelSize")
+                    .and_then(Value::as_str)
+                    .and_then(|value| value.parse::<f64>().ok())
+                    .filter(|value| value.is_finite() && *value > 0.0),
+                label_orientation: expression
+                    .get("labelOrientation")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                visible: expression.get("hidden") != Some(&Value::Bool(true)),
+                ast: None,
+                parametric_ast: None,
+                polar_ast: None,
+                vector_ast: Some(vector_ast),
+                matrix_ast,
+                surface_ast: None,
+                line,
+                col,
+            });
+            continue;
+        }
+        let variable_definition = if expression.get("parametricDomain").is_none()
+            && expression.get("polarDomain").is_none()
+        {
+            parse_native_variable_definition(latex)
+        } else {
+            None
         };
+        if let Some((variable_name, ast)) = variable_definition {
+            if ast.variable_usage() != (false, false) {
+                diagnostics.push(diagnostic(
+                    "error",
+                    "E_NATIVE_VARIABLE_DEFINITION",
+                    "Shared variable definitions must not depend on x or y.",
+                    line,
+                    col,
+                    Some(id),
+                    Some("latex"),
+                ));
+                continue;
+            }
+            let slider_bounds = if let Some(bounds) = expression.get("sliderBounds") {
+                match parse_native_slider_bounds(bounds, degree_mode) {
+                    Some(bounds) => Some(bounds),
+                    None => {
+                        diagnostics.push(diagnostic(
+                            "error",
+                            "E_NATIVE_SLIDER_BOUNDS",
+                            "Slider bounds must be finite numeric constants with min < max and a positive optional step.",
+                            line,
+                            col,
+                            Some(id),
+                            Some("slider"),
+                        ));
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            expressions.push(NativeGraphExpression {
+                id: id.to_string(),
+                latex: latex.to_string(),
+                curve_kind: None,
+                domain: None,
+                x_domain: None,
+                y_domain: None,
+                z_domain: None,
+                plane: None,
+                independent_variable: None,
+                variable_name: Some(variable_name),
+                initial_value: None,
+                slider_bounds,
+                color: expression
+                    .get("color")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                line_width: None,
+                line_style: None,
+                line_opacity: None,
+                point: None,
+                vector: None,
+                transformed_vector: None,
+                text: None,
+                table_columns: None,
+                table_series: None,
+                point_style: None,
+                point_size: None,
+                point_opacity: None,
+                show_label: None,
+                label: None,
+                label_scale: None,
+                label_orientation: None,
+                visible: false,
+                ast: Some(ast),
+                parametric_ast: None,
+                polar_ast: None,
+                vector_ast: None,
+                matrix_ast: None,
+                surface_ast: None,
+                line,
+                col,
+            });
+            continue;
+        }
+        if expression.get("sliderBounds").is_some() {
+            diagnostics.push(diagnostic(
+                "error",
+                "E_NATIVE_SLIDER_DEFINITION_REQUIRED",
+                "Native sliders are supported only on scalar definitions such as 'a=1'.",
+                line,
+                col,
+                Some(id),
+                Some("slider"),
+            ));
+            continue;
+        }
+        let parametric_domain = expression.get("parametricDomain");
+        let polar_domain = expression.get("polarDomain");
+        if parametric_domain.is_some() && polar_domain.is_some() {
+            diagnostics.push(diagnostic(
+                "error",
+                "E_NATIVE_CURVE_DOMAIN",
+                "An expression cannot use both parametricDomain and polarDomain.",
+                line,
+                col,
+                Some(id),
+                Some("parametricDomain"),
+            ));
+            continue;
+        }
+        let (curve_kind, domain, ast, independent_variable, point, parametric_ast, polar_ast) =
+            if let Some(value) = parametric_domain {
+                let Some(domain) = parse_native_domain(value, degree_mode) else {
+                    diagnostics.push(diagnostic(
+                        "error",
+                        "E_NATIVE_CURVE_DOMAIN",
+                        "Parametric domain bounds must be finite numeric constants with min < max.",
+                        line,
+                        col,
+                        Some(id),
+                        Some("parametricDomain"),
+                    ));
+                    continue;
+                };
+                let Some(parametric_ast) = parse_native_parametric(latex) else {
+                    diagnostics.push(diagnostic(
+                        "error",
+                        "E_NATIVE_PARAMETRIC",
+                        "Parametric curves must be a coordinate pair such as '\\left(t, t^2\\right)' and must not depend on x or y.",
+                        line,
+                        col,
+                        Some(id),
+                        Some("latex"),
+                    ));
+                    continue;
+                };
+                (
+                    Some("parametric"),
+                    Some(domain),
+                    None,
+                    None,
+                    None,
+                    Some(parametric_ast),
+                    None,
+                )
+            } else if let Some(value) = polar_domain {
+                let Some(domain) = parse_native_domain(value, degree_mode) else {
+                    diagnostics.push(diagnostic(
+                        "error",
+                        "E_NATIVE_CURVE_DOMAIN",
+                        "Polar domain bounds must be finite numeric constants with min < max.",
+                        line,
+                        col,
+                        Some(id),
+                        Some("polarDomain"),
+                    ));
+                    continue;
+                };
+                let Some(polar_ast) = parse_native_polar(latex) else {
+                    diagnostics.push(diagnostic(
+                        "error",
+                        "E_NATIVE_POLAR",
+                        "Polar curves must use a radius definition such as 'r=2\\cos(3\\theta)' and must not depend on x or y.",
+                        line,
+                        col,
+                        Some(id),
+                        Some("latex"),
+                    ));
+                    continue;
+                };
+                (
+                    Some("polar"),
+                    Some(domain),
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(polar_ast),
+                )
+            } else {
+                match super::compile_curve(latex) {
+                    Ok((ast, independent_variable)) => (
+                        None,
+                        None,
+                        Some(ast),
+                        Some(independent_variable),
+                        None,
+                        None,
+                        None,
+                    ),
+                    Err(_) => match parse_native_point(latex, degree_mode) {
+                        Some(point) => (None, None, None, None, Some(point), None, None),
+                        None => {
+                            diagnostics.push(diagnostic(
+                                "error",
+                                "E_NATIVE_EXPRESSION",
+                                "This expression is not supported by the native Rust graph renderer yet.",
+                                line,
+                                col,
+                                Some(id),
+                                Some("latex"),
+                            ));
+                            continue;
+                        }
+                    },
+                }
+            };
 
+        let is_point = point.is_some();
+        let point_style_fields = ["pointStyle", "pointSize", "pointOpacity"];
+        let curve_style_fields = ["lineWidth", "lineStyle", "lineOpacity"];
+        let shared_fields = [
+            "id",
+            "latex",
+            "color",
+            "hidden",
+            "showLabel",
+            "label",
+            "labelSize",
+            "labelOrientation",
+            "parametricDomain",
+            "polarDomain",
+            "xDomain",
+            "yDomain",
+            "zDomain",
+            "plane",
+            "vector",
+            "complex",
+            "matrix",
+        ];
         for field in expression.as_object().into_iter().flat_map(Map::keys) {
-            if !["id", "latex", "color", "hidden"].contains(&field.as_str()) {
+            let supported = shared_fields.contains(&field.as_str())
+                || field == "sliderBounds"
+                || (is_point && point_style_fields.contains(&field.as_str()))
+                || (!is_point && curve_style_fields.contains(&field.as_str()));
+            if !supported {
                 diagnostics.push(diagnostic(
                     "warning",
                     "W_NATIVE_STYLE_UNSUPPORTED",
@@ -1733,73 +2978,480 @@ pub fn compile_native_desmos_dsl(source: &str) -> NativeCompileResult {
                 ));
             }
         }
+        let label_scale = expression
+            .get("labelSize")
+            .and_then(Value::as_str)
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|value| value.is_finite() && *value > 0.0);
+        if expression.get("labelSize").is_some() && label_scale.is_none() {
+            diagnostics.push(diagnostic(
+                "warning",
+                "W_NATIVE_LABEL_SIZE_UNSUPPORTED",
+                "The native renderer supports positive numeric labelSize values as scale factors.",
+                line,
+                col,
+                Some(id),
+                Some("labelSize"),
+            ));
+        }
         expressions.push(NativeGraphExpression {
             id: id.to_string(),
             latex: latex.to_string(),
+            curve_kind,
+            domain,
+            x_domain: None,
+            y_domain: None,
+            z_domain: None,
+            plane: expression
+                .get("plane")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            independent_variable: if is_point { None } else { independent_variable },
+            variable_name: None,
+            initial_value: None,
+            slider_bounds: None,
             color: expression
                 .get("color")
                 .and_then(Value::as_str)
                 .map(str::to_string),
+            line_width: (!is_point)
+                .then(|| expression.get("lineWidth").and_then(Value::as_f64))
+                .flatten(),
+            line_style: (!is_point)
+                .then(|| {
+                    expression
+                        .get("lineStyle")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .flatten(),
+            line_opacity: (!is_point)
+                .then(|| expression.get("lineOpacity").and_then(Value::as_f64))
+                .flatten(),
+            point,
+            vector: None,
+            transformed_vector: None,
+            text: None,
+            table_columns: None,
+            table_series: None,
+            point_style: is_point
+                .then(|| {
+                    expression
+                        .get("pointStyle")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .flatten(),
+            point_size: is_point
+                .then(|| expression.get("pointSize").and_then(Value::as_f64))
+                .flatten(),
+            point_opacity: is_point
+                .then(|| expression.get("pointOpacity").and_then(Value::as_f64))
+                .flatten(),
+            show_label: expression.get("showLabel").and_then(Value::as_bool),
+            label: expression
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            label_scale,
+            label_orientation: expression
+                .get("labelOrientation")
+                .and_then(Value::as_str)
+                .map(str::to_string),
             visible: expression.get("hidden") != Some(&Value::Bool(true)),
             ast,
+            parametric_ast,
+            polar_ast,
+            vector_ast: None,
+            matrix_ast: None,
+            surface_ast: None,
+            line,
+            col,
         });
     }
 
+    let mut native_settings = NativeGraphSettings::default();
+    let mut unsupported_settings = Vec::new();
     if let Some(settings) = &document.settings {
-        if !settings.is_empty() {
+        for (key, value) in settings {
+            match key.as_str() {
+                "xAxisArrowMode" => {
+                    native_settings.x_axis_arrow_mode = value.as_str().map(str::to_string);
+                }
+                "yAxisArrowMode" => {
+                    native_settings.y_axis_arrow_mode = value.as_str().map(str::to_string);
+                }
+                "xAxisLabel" => {
+                    native_settings.x_axis_label = value.as_str().map(str::to_string);
+                }
+                "yAxisLabel" => {
+                    native_settings.y_axis_label = value.as_str().map(str::to_string);
+                }
+                "degreeMode" => native_settings.degree_mode = value.as_bool(),
+                _ => unsupported_settings.push(key.clone()),
+            }
+        }
+        if !unsupported_settings.is_empty() {
             diagnostics.push(diagnostic(
                 "warning",
                 "W_NATIVE_SETTINGS_UNSUPPORTED",
-                "The native renderer does not apply Desmos graph settings yet.",
+                format!(
+                    "The native renderer does not apply these graph settings: {}.",
+                    unsupported_settings.join(", ")
+                ),
                 1,
                 1,
                 None,
-                None,
+                Some("settings"),
             ));
         }
     }
-    if document
+    if let Some(options) = document
         .options
         .as_ref()
-        .is_some_and(|options| !options.is_empty())
+        .filter(|options| !options.is_empty())
     {
         diagnostics.push(diagnostic(
             "warning",
             "W_NATIVE_OPTIONS_UNSUPPORTED",
-            "The native renderer does not apply Desmos calculator options.",
+            format!(
+                "The native renderer does not apply these Desmos calculator options: {}.",
+                options.keys().cloned().collect::<Vec<_>>().join(", ")
+            ),
             1,
             1,
             None,
-            None,
+            Some("options"),
         ));
     }
 
+    let settings = (!matches!(
+        (
+            &native_settings.x_axis_arrow_mode,
+            &native_settings.y_axis_arrow_mode,
+            &native_settings.x_axis_label,
+            &native_settings.y_axis_label,
+            native_settings.degree_mode
+        ),
+        (None, None, None, None, None)
+    ))
+    .then_some(native_settings);
     let ok = !diagnostics.iter().any(|entry| entry.severity == "error");
     NativeCompileResult {
         ok,
         output: ok.then_some(NativeGraphDocument {
             expressions,
+            settings,
             bounds: document.bounds,
         }),
         diagnostics,
     }
 }
 
+fn resolve_native_variables(
+    document: &mut NativeGraphDocument,
+    overrides: &HashMap<String, f64>,
+    degree_mode: bool,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<HashMap<String, f64>> {
+    let mut definition_indexes = HashMap::new();
+    for (index, expression) in document.expressions.iter().enumerate() {
+        let Some(name) = expression.variable_name.as_deref() else {
+            continue;
+        };
+        if let Some(first_index) = definition_indexes.insert(name.to_string(), index) {
+            let first = &document.expressions[first_index];
+            diagnostics.push(diagnostic(
+                "error",
+                "E_NATIVE_DUPLICATE_VARIABLE",
+                format!(
+                    "Variable '{name}' is defined more than once (first on line {}).",
+                    first.line
+                ),
+                expression.line,
+                expression.col,
+                Some(&expression.id),
+                Some("latex"),
+            ));
+        }
+    }
+
+    for (name, value) in overrides {
+        match definition_indexes
+            .get(name)
+            .map(|index| &document.expressions[*index])
+        {
+            Some(expression) if expression.slider_bounds.is_some() => {
+                let bounds = expression.slider_bounds.as_ref().unwrap();
+                if !value.is_finite() || *value < bounds.min || *value > bounds.max {
+                    diagnostics.push(diagnostic(
+                        "error",
+                        "E_NATIVE_SLIDER_VALUE",
+                        format!("Slider value for '{name}' must be within its configured bounds."),
+                        expression.line,
+                        expression.col,
+                        Some(&expression.id),
+                        Some("slider"),
+                    ));
+                }
+            }
+            Some(expression) => diagnostics.push(diagnostic(
+                "error",
+                "E_NATIVE_NOT_SLIDER",
+                format!("'{name}' is not a slider variable."),
+                expression.line,
+                expression.col,
+                Some(&expression.id),
+                Some("slider"),
+            )),
+            None => diagnostics.push(diagnostic(
+                "error",
+                "E_NATIVE_UNKNOWN_SLIDER",
+                format!("No variable definition exists for slider '{name}'."),
+                1,
+                1,
+                None,
+                Some("slider"),
+            )),
+        }
+    }
+
+    for expression in &document.expressions {
+        let parameter = match expression.curve_kind {
+            Some("parametric") => Some("t"),
+            Some("polar") => Some("theta"),
+            _ => None,
+        };
+        if let Some(parameter) = parameter.filter(|name| definition_indexes.contains_key(*name)) {
+            diagnostics.push(diagnostic(
+                "error",
+                "E_NATIVE_PARAMETER_DEFINITION",
+                format!("'{parameter}' is reserved as the parameter of this curve."),
+                expression.line,
+                expression.col,
+                Some(&expression.id),
+                Some("latex"),
+            ));
+        }
+        let mut references = HashSet::new();
+        if let Some(ast) = expression.ast.as_ref() {
+            ast.referenced_variables(&mut references);
+        }
+        if let Some((x_ast, y_ast)) = expression.parametric_ast.as_ref() {
+            x_ast.referenced_variables(&mut references);
+            y_ast.referenced_variables(&mut references);
+        }
+        if let Some(ast) = expression.polar_ast.as_ref() {
+            ast.referenced_variables(&mut references);
+        }
+        if let Some(ast) = expression.surface_ast.as_ref() {
+            ast.referenced_variables(&mut references);
+        }
+        if let Some((x_ast, y_ast)) = expression.vector_ast.as_ref() {
+            x_ast.referenced_variables(&mut references);
+            y_ast.referenced_variables(&mut references);
+        }
+        if let Some(matrix_ast) = expression.matrix_ast.as_ref() {
+            for entry in matrix_ast {
+                entry.referenced_variables(&mut references);
+            }
+        }
+        for name in references {
+            if parameter == Some(name.as_str()) {
+                continue;
+            }
+            if !definition_indexes.contains_key(&name) {
+                diagnostics.push(diagnostic(
+                    "error",
+                    "E_NATIVE_UNDEFINED_VARIABLE",
+                    format!("Variable '{name}' has no definition in this DSL graph."),
+                    expression.line,
+                    expression.col,
+                    Some(&expression.id),
+                    Some("latex"),
+                ));
+            }
+        }
+    }
+    if diagnostics.iter().any(|entry| entry.severity == "error") {
+        return None;
+    }
+
+    let mut values = HashMap::new();
+    for (name, index) in &definition_indexes {
+        let expression = &document.expressions[*index];
+        let ast = expression.ast.as_ref()?;
+        if expression.slider_bounds.is_none() {
+            continue;
+        }
+        let mut references = HashSet::new();
+        ast.referenced_variables(&mut references);
+        if !references.is_empty() || ast.variable_usage() != (false, false) {
+            diagnostics.push(diagnostic(
+                "error",
+                "E_NATIVE_SLIDER_INITIAL_VALUE",
+                "A slider must be initialized with a constant value.",
+                expression.line,
+                expression.col,
+                Some(&expression.id),
+                Some("latex"),
+            ));
+            continue;
+        }
+        let initial_value = ast.evaluate_with_angle_mode(0.0, degree_mode);
+        let bounds = expression.slider_bounds.as_ref()?;
+        let value = overrides.get(name).copied().unwrap_or(initial_value);
+        if !value.is_finite() || value < bounds.min || value > bounds.max {
+            diagnostics.push(diagnostic(
+                "error",
+                "E_NATIVE_SLIDER_VALUE",
+                format!(
+                    "Initial slider value for '{name}' must be within [{}, {}].",
+                    bounds.min, bounds.max
+                ),
+                expression.line,
+                expression.col,
+                Some(&expression.id),
+                Some("slider"),
+            ));
+        } else {
+            values.insert(name.clone(), value);
+        }
+    }
+
+    for _ in 0..definition_indexes.len() {
+        let mut changed = false;
+        for (name, index) in &definition_indexes {
+            if values.contains_key(name) {
+                continue;
+            }
+            let expression = &document.expressions[*index];
+            let Some(ast) = expression.ast.as_ref() else {
+                continue;
+            };
+            let mut references = HashSet::new();
+            ast.referenced_variables(&mut references);
+            if references
+                .iter()
+                .all(|reference| values.contains_key(reference))
+            {
+                let value = ast.evaluate_with_variables(0.0, &values, degree_mode);
+                if value.is_finite() {
+                    values.insert(name.clone(), value);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    for (name, index) in &definition_indexes {
+        if !values.contains_key(name) {
+            let expression = &document.expressions[*index];
+            diagnostics.push(diagnostic(
+                "error",
+                "E_NATIVE_VARIABLE_CYCLE",
+                format!("Variable '{name}' depends on a circular or undefined definition."),
+                expression.line,
+                expression.col,
+                Some(&expression.id),
+                Some("latex"),
+            ));
+        }
+    }
+    if diagnostics.iter().any(|entry| entry.severity == "error") {
+        return None;
+    }
+
+    for expression in &mut document.expressions {
+        if let Some(name) = expression.variable_name.as_deref() {
+            expression.initial_value = values.get(name).copied();
+        }
+        let Some((x_ast, y_ast)) = expression.vector_ast.as_ref() else {
+            continue;
+        };
+        let x = x_ast.evaluate_with_variables(0.0, &values, degree_mode);
+        let y = y_ast.evaluate_with_variables(0.0, &values, degree_mode);
+        if !x.is_finite() || !y.is_finite() {
+            diagnostics.push(diagnostic(
+                "error",
+                "E_NATIVE_VECTOR_VALUE",
+                "Vector coordinates must evaluate to finite numbers.",
+                expression.line,
+                expression.col,
+                Some(&expression.id),
+                Some("latex"),
+            ));
+            continue;
+        }
+        expression.vector = Some(NativePoint { x, y });
+        if let Some(matrix_ast) = expression.matrix_ast.as_ref() {
+            let matrix: [f64; 4] = std::array::from_fn(|index| {
+                matrix_ast[index].evaluate_with_variables(0.0, &values, degree_mode)
+            });
+            if matrix.iter().any(|entry| !entry.is_finite()) {
+                diagnostics.push(diagnostic(
+                    "error",
+                    "E_NATIVE_MATRIX_VALUE",
+                    "Matrix entries must evaluate to finite numbers.",
+                    expression.line,
+                    expression.col,
+                    Some(&expression.id),
+                    Some("matrix"),
+                ));
+                continue;
+            }
+            let transformed_x = matrix[0] * x + matrix[1] * y;
+            let transformed_y = matrix[2] * x + matrix[3] * y;
+            if !transformed_x.is_finite() || !transformed_y.is_finite() {
+                diagnostics.push(diagnostic(
+                    "error",
+                    "E_NATIVE_TRANSFORM_VALUE",
+                    "The matrix transformation produced non-finite coordinates.",
+                    expression.line,
+                    expression.col,
+                    Some(&expression.id),
+                    Some("matrix"),
+                ));
+                continue;
+            }
+            expression.transformed_vector = Some(NativePoint {
+                x: transformed_x,
+                y: transformed_y,
+            });
+        }
+    }
+    if diagnostics.iter().any(|entry| entry.severity == "error") {
+        return None;
+    }
+    Some(values)
+}
+
 pub fn sample_native_desmos_dsl(
     source: &str,
     x_min: f64,
     x_max: f64,
+    y_min: f64,
+    y_max: f64,
     sample_count: usize,
+    options: NativeSampleOptions<'_>,
 ) -> NativeSampleResult {
     if !x_min.is_finite()
         || !x_max.is_finite()
         || x_min >= x_max
+        || !y_min.is_finite()
+        || !y_max.is_finite()
+        || y_min >= y_max
         || !(2..=super::MAX_SAMPLES).contains(&sample_count)
     {
         return NativeSampleResult {
             ok: false,
             output: None,
             samples: Vec::new(),
+            paths: Vec::new(),
+            surfaces: Vec::new(),
             diagnostics: vec![diagnostic(
                 "error",
                 "E_SAMPLE_RANGE",
@@ -1812,38 +3464,260 @@ pub fn sample_native_desmos_dsl(
         };
     }
 
-    let compiled = compile_native_desmos_dsl(source);
-    let Some(document) = compiled.output else {
+    let compiled = compile_native_desmos_dsl_with_mode(source, options.is_3d);
+    let Some(mut document) = compiled.output else {
         return NativeSampleResult {
             ok: false,
             output: None,
             samples: Vec::new(),
+            paths: Vec::new(),
+            surfaces: Vec::new(),
             diagnostics: compiled.diagnostics,
         };
     };
-    let (x_min, x_max) = document
-        .bounds
+    let mut diagnostics = compiled.diagnostics;
+    let (x_min, x_max, y_min, y_max) = if options.use_document_bounds {
+        document
+            .bounds
+            .as_ref()
+            .map_or((x_min, x_max, y_min, y_max), |bounds| {
+                (bounds.left, bounds.right, bounds.bottom, bounds.top)
+            })
+    } else {
+        (x_min, x_max, y_min, y_max)
+    };
+    let degree_mode = document
+        .settings
         .as_ref()
-        .map_or((x_min, x_max), |bounds| (bounds.left, bounds.right));
-    let step = (x_max - x_min) / (sample_count - 1) as f64;
-    let samples = document
-        .expressions
-        .iter()
-        .map(|expression| NativeSample {
-            id: expression.id.clone(),
-            values: (0..sample_count)
+        .and_then(|settings| settings.degree_mode)
+        .unwrap_or(false);
+    let Some(variables) = resolve_native_variables(
+        &mut document,
+        options.variable_overrides,
+        degree_mode,
+        &mut diagnostics,
+    ) else {
+        return NativeSampleResult {
+            ok: false,
+            output: None,
+            samples: Vec::new(),
+            paths: Vec::new(),
+            surfaces: Vec::new(),
+            diagnostics,
+        };
+    };
+    let mut samples = Vec::new();
+    let mut paths = Vec::new();
+    let mut surfaces = Vec::new();
+    for expression in &document.expressions {
+        if expression.variable_name.is_some() {
+            continue;
+        }
+        if let Some(ast) = expression.surface_ast.as_ref() {
+            let x_domain = expression
+                .x_domain
+                .as_ref()
+                .map_or((x_min, x_max), |domain| (domain.min, domain.max));
+            let y_domain = expression
+                .y_domain
+                .as_ref()
+                .map_or((y_min, y_max), |domain| (domain.min, domain.max));
+            if (options.x_log_scale && x_domain.0 <= 0.0)
+                || (options.y_log_scale && y_domain.0 <= 0.0)
+            {
+                diagnostics.push(diagnostic(
+                    "error",
+                    "E_LOG_RANGE",
+                    "Logarithmic surface axes require positive domain minima.",
+                    expression.line,
+                    expression.col,
+                    Some(&expression.id),
+                    Some("xDomain"),
+                ));
+                continue;
+            }
+            let resolution = ((sample_count as f64).sqrt().ceil() as usize).clamp(24, 128);
+            let x_values = (0..resolution)
                 .map(|index| {
-                    let value = expression.ast.evaluate(x_min + index as f64 * step);
-                    value.is_finite().then_some(value)
+                    super::sample_coordinate(
+                        x_domain.0,
+                        x_domain.1,
+                        index as f64 / (resolution - 1) as f64,
+                        options.x_log_scale,
+                    )
                 })
-                .collect(),
-        })
-        .collect();
+                .collect::<Vec<_>>();
+            let y_values = (0..resolution)
+                .map(|index| {
+                    super::sample_coordinate(
+                        y_domain.0,
+                        y_domain.1,
+                        index as f64 / (resolution - 1) as f64,
+                        options.y_log_scale,
+                    )
+                })
+                .collect::<Vec<_>>();
+            let z_domain = expression.z_domain.as_ref();
+            if options.z_log_scale
+                && z_domain.is_some_and(|domain| domain.min <= 0.0)
+            {
+                diagnostics.push(diagnostic(
+                    "error",
+                    "E_LOG_RANGE",
+                    "A logarithmic Z axis requires a positive zDomain minimum.",
+                    expression.line,
+                    expression.col,
+                    Some(&expression.id),
+                    Some("zDomain"),
+                ));
+                continue;
+            }
+            let mut z_values = Vec::with_capacity(resolution * resolution);
+            for &y in &y_values {
+                for &x in &x_values {
+                    let z = ast.evaluate_with_xy(x, y, &variables, degree_mode);
+                    z_values.push(
+                        (z.is_finite()
+                            && (!options.z_log_scale || z > 0.0)
+                            && z_domain
+                                .map_or(true, |domain| domain.min <= z && z <= domain.max))
+                        .then_some(z),
+                    );
+                }
+            }
+            surfaces.push(NativeSurfaceSample {
+                id: expression.id.clone(),
+                x_values,
+                y_values,
+                z_values,
+            });
+            continue;
+        }
+        if let Some(ast) = expression.ast.as_ref() {
+            let independent_variable = expression.independent_variable.unwrap_or("x");
+            let (range_min, range_max) = if independent_variable == "y" {
+                (y_min, y_max)
+            } else {
+                (x_min, x_max)
+            };
+            let log_scale = if independent_variable == "y" {
+                match expression.plane.as_deref().unwrap_or(options.plane) {
+                    "xz" | "yz" => options.z_log_scale,
+                    _ => options.y_log_scale,
+                }
+            } else {
+                match expression.plane.as_deref().unwrap_or(options.plane) {
+                    "yz" => options.y_log_scale,
+                    _ => options.x_log_scale,
+                }
+            };
+            let dependent_log_scale = if independent_variable == "y" {
+                match expression.plane.as_deref().unwrap_or(options.plane) {
+                    "yz" => options.y_log_scale,
+                    _ => options.x_log_scale,
+                }
+            } else {
+                match expression.plane.as_deref().unwrap_or(options.plane) {
+                    "xz" | "yz" => options.z_log_scale,
+                    _ => options.y_log_scale,
+                }
+            };
+            if log_scale && range_min <= 0.0 {
+                diagnostics.push(diagnostic(
+                    "error",
+                    "E_LOG_RANGE",
+                    "A logarithmic curve axis requires a positive domain minimum.",
+                    expression.line,
+                    expression.col,
+                    Some(&expression.id),
+                    Some("plane"),
+                ));
+                continue;
+            }
+            samples.push(NativeSample {
+                id: expression.id.clone(),
+                independent_variable,
+                values: (0..sample_count)
+                    .map(|index| {
+                        let input = super::sample_coordinate(
+                            range_min,
+                            range_max,
+                            index as f64 / (sample_count - 1) as f64,
+                            log_scale,
+                        );
+                        let value = ast.evaluate_with_variables(
+                            input,
+                            &variables,
+                            degree_mode,
+                        );
+                        (value.is_finite() && (!dependent_log_scale || value > 0.0))
+                            .then_some(value)
+                    })
+                    .collect(),
+            });
+        }
+        let Some(domain) = expression.domain.as_ref() else {
+            continue;
+        };
+        let (kind, points) = if let Some((x_ast, y_ast)) = expression.parametric_ast.as_ref() {
+            let step = (domain.max - domain.min) / (sample_count - 1) as f64;
+            let points = (0..sample_count)
+                .map(|index| {
+                    let parameter = domain.min + index as f64 * step;
+                    let mut curve_variables = variables.clone();
+                    curve_variables.insert("t".to_string(), parameter);
+                    let x = x_ast.evaluate_with_variables(0.0, &curve_variables, degree_mode);
+                    let y = y_ast.evaluate_with_variables(0.0, &curve_variables, degree_mode);
+                    (x.is_finite() && y.is_finite()).then_some(NativePoint { x, y })
+                })
+                .collect();
+            ("parametric", points)
+        } else if let Some(radius_ast) = expression.polar_ast.as_ref() {
+            let step = (domain.max - domain.min) / (sample_count - 1) as f64;
+            let points = (0..sample_count)
+                .map(|index| {
+                    let theta = domain.min + index as f64 * step;
+                    let mut curve_variables = variables.clone();
+                    curve_variables.insert("theta".to_string(), theta);
+                    let radius =
+                        radius_ast.evaluate_with_variables(0.0, &curve_variables, degree_mode);
+                    let theta_radians = if degree_mode {
+                        theta.to_radians()
+                    } else {
+                        theta
+                    };
+                    let x = radius * theta_radians.cos();
+                    let y = radius * theta_radians.sin();
+                    (x.is_finite() && y.is_finite()).then_some(NativePoint { x, y })
+                })
+                .collect();
+            ("polar", points)
+        } else {
+            continue;
+        };
+        paths.push(NativePathSample {
+            id: expression.id.clone(),
+            kind,
+            points,
+        });
+    }
+    if diagnostics.iter().any(|entry| entry.severity == "error") {
+        return NativeSampleResult {
+            ok: false,
+            output: None,
+            samples: Vec::new(),
+            paths: Vec::new(),
+            surfaces: Vec::new(),
+            diagnostics,
+        };
+    }
     NativeSampleResult {
         ok: true,
         output: Some(document),
         samples,
-        diagnostics: compiled.diagnostics,
+        paths,
+        surfaces,
+        diagnostics,
     }
 }
 
@@ -1899,8 +3773,116 @@ fn add_expression(
 
 #[cfg(test)]
 mod tests {
-    use super::{compile_desmos_dsl, sample_native_desmos_dsl};
+    use super::compile_desmos_dsl;
     use serde_json::json;
+    use std::collections::HashMap;
+
+    fn sample_native_desmos_dsl(
+        source: &str,
+        x_min: f64,
+        x_max: f64,
+        y_min: f64,
+        y_max: f64,
+        sample_count: usize,
+    ) -> super::NativeSampleResult {
+        super::sample_native_desmos_dsl(
+            source,
+            x_min,
+            x_max,
+            y_min,
+            y_max,
+            sample_count,
+            super::NativeSampleOptions {
+                variable_overrides: &HashMap::new(),
+                use_document_bounds: true,
+                is_3d: false,
+                plane: "xy",
+                x_log_scale: false,
+                y_log_scale: false,
+                z_log_scale: false,
+            },
+        )
+    }
+
+    fn sample_native_desmos_dsl_with_overrides(
+        source: &str,
+        overrides: &HashMap<String, f64>,
+    ) -> super::NativeSampleResult {
+        super::sample_native_desmos_dsl(
+            source,
+            -1.0,
+            1.0,
+            -2.0,
+            2.0,
+            3,
+            super::NativeSampleOptions {
+                variable_overrides: overrides,
+                use_document_bounds: true,
+                is_3d: false,
+                plane: "xy",
+                x_log_scale: false,
+                y_log_scale: false,
+                z_log_scale: false,
+            },
+        )
+    }
+
+    #[test]
+    fn renders_vectors_complex_numbers_and_matrix_transforms() {
+        let source = r#"@a [slider=(0,5)]: a=2
+@v [vector, matrix=(0,-1,a,0), showLabel]: \left(a,1\right)
+@z [complex]: z=\left(2,-3\right)"#;
+        let result = sample_native_desmos_dsl(source, -5.0, 5.0, -5.0, 5.0, 5);
+
+        assert!(result.ok, "{:?}", result.diagnostics);
+        let expressions = &result.output.unwrap().expressions;
+        let vector = expressions
+            .iter()
+            .find(|expression| expression.id == "v")
+            .unwrap();
+        assert_eq!(vector.vector, Some(super::NativePoint { x: 2.0, y: 1.0 }));
+        assert_eq!(
+            vector.transformed_vector,
+            Some(super::NativePoint { x: -1.0, y: 4.0 })
+        );
+        assert_eq!(
+            expressions
+                .iter()
+                .find(|expression| expression.id == "z")
+                .unwrap()
+                .vector,
+            Some(super::NativePoint { x: 2.0, y: -3.0 })
+        );
+
+        let overrides = [("a".to_string(), 3.0)].into();
+        let updated = sample_native_desmos_dsl_with_overrides(source, &overrides);
+        assert!(updated.ok, "{:?}", updated.diagnostics);
+        let vector = updated
+            .output
+            .unwrap()
+            .expressions
+            .into_iter()
+            .find(|expression| expression.id == "v")
+            .unwrap();
+        assert_eq!(vector.vector, Some(super::NativePoint { x: 3.0, y: 1.0 }));
+        assert_eq!(
+            vector.transformed_vector,
+            Some(super::NativePoint { x: -1.0, y: 9.0 })
+        );
+    }
+
+    #[test]
+    fn rejects_matrices_without_vectors_and_vector_coordinates_using_x_or_y() {
+        for (source, code) in [
+            ("@curve [matrix=(1,0,0,1)]: y=x", "E_NATIVE_MATRIX_VECTOR"),
+            ("@v [vector]: \\left(x,y\\right)", "E_NATIVE_VECTOR"),
+            ("@v [vector, matrix=(x,0,0,1)]: (1,2)", "E_NATIVE_MATRIX"),
+        ] {
+            let result = sample_native_desmos_dsl(source, -1.0, 1.0, -1.0, 1.0, 3);
+            assert!(!result.ok);
+            assert!(result.diagnostics.iter().any(|entry| entry.code == code));
+        }
+    }
 
     #[test]
     fn compiles_expression_headers_attributes_and_plain_latex() {
@@ -2060,6 +4042,8 @@ y=0"#,
             "@parabola [color=red]: y=x^2\n@hidden [hidden]: y=sin(x)",
             -1.0,
             1.0,
+            -1.0,
+            1.0,
             3,
         );
 
@@ -2073,8 +4057,8 @@ y=0"#,
                 .values,
             vec![Some(1.0), Some(0.0), Some(1.0)]
         );
-        assert_eq!(
-            result
+        assert!(
+            !result
                 .output
                 .as_ref()
                 .unwrap()
@@ -2082,18 +4066,456 @@ y=0"#,
                 .iter()
                 .find(|expression| expression.id == "hidden")
                 .unwrap()
-                .visible,
-            false
+                .visible
         );
     }
 
     #[test]
-    fn refuses_dsl_items_not_supported_by_the_native_renderer() {
-        let result =
-            sample_native_desmos_dsl("%table values\n  col latex=x values=(1,2)\n", -1.0, 1.0, 3);
+    fn applies_supported_curve_styling_without_native_style_warnings() {
+        let result = sample_native_desmos_dsl(
+            "@styled [lineWidth=4, lineStyle=dashed, lineOpacity=0.25]: y=x",
+            -1.0,
+            1.0,
+            -1.0,
+            1.0,
+            3,
+        );
+
+        assert!(result.ok, "{:?}", result.diagnostics);
+        let expression = &result.output.unwrap().expressions[0];
+        assert_eq!(expression.line_width, Some(4.0));
+        assert_eq!(expression.line_style.as_deref(), Some("DASHED"));
+        assert_eq!(expression.line_opacity, Some(0.25));
+        assert!(!result
+            .diagnostics
+            .iter()
+            .any(|entry| entry.code == "W_NATIVE_STYLE_UNSUPPORTED"));
+    }
+
+    #[test]
+    fn applies_supported_graph_settings_and_keeps_options_explicitly_unsupported() {
+        let result = sample_native_desmos_dsl(
+            r#"%settings xAxisArrowMode=both yAxisArrowMode=positive xAxisLabel="time (s)" yAxisLabel=height degreeMode=true
+@sine: y=sin(30)"#,
+            -1.0,
+            1.0,
+            -1.0,
+            1.0,
+            3,
+        );
+
+        assert!(result.ok, "{:?}", result.diagnostics);
+        let output = result.output.unwrap();
+        let settings = output.settings.unwrap();
+        assert_eq!(settings.x_axis_arrow_mode.as_deref(), Some("BOTH"));
+        assert_eq!(settings.y_axis_arrow_mode.as_deref(), Some("POSITIVE"));
+        assert_eq!(settings.x_axis_label.as_deref(), Some("time (s)"));
+        assert_eq!(settings.y_axis_label.as_deref(), Some("height"));
+        assert_eq!(settings.degree_mode, Some(true));
+        assert!((result.samples[0].values[0].unwrap() - 0.5).abs() < 1e-12);
+
+        let options = sample_native_desmos_dsl(
+            "%options keypad=false zoomButtons=true\ny=x",
+            -1.0,
+            1.0,
+            -1.0,
+            1.0,
+            3,
+        );
+        let warning = options
+            .diagnostics
+            .iter()
+            .find(|entry| entry.code == "W_NATIVE_OPTIONS_UNSUPPORTED")
+            .unwrap();
+        assert!(warning.message.contains("keypad"));
+        assert!(warning.message.contains("zoomButtons"));
+        assert_eq!(warning.field.as_deref(), Some("options"));
+    }
+
+    #[test]
+    fn renders_fixed_points_and_curve_labels_with_point_attributes() {
+        let result = sample_native_desmos_dsl(
+            r#"@peak [color=red, pointStyle=diamond, pointSize=12, pointOpacity=0.5, showLabel, label="Peak", labelSize=1.5, labelOrientation=above]: P=\left(1,\frac{3}{2}\right)
+@bare [pointStyle=open]: \left(-1,2\right)
+@curve [showLabel, labelOrientation=left]: y=x"#,
+            -2.0,
+            2.0,
+            -2.0,
+            2.0,
+            3,
+        );
+
+        assert!(result.ok, "{:?}", result.diagnostics);
+        assert_eq!(result.samples.len(), 1);
+        assert_eq!(result.samples[0].id, "curve");
+        let expressions = &result.output.unwrap().expressions;
+        let peak = expressions
+            .iter()
+            .find(|expression| expression.id == "peak")
+            .unwrap();
+        assert_eq!(peak.point, Some(super::NativePoint { x: 1.0, y: 1.5 }));
+        assert_eq!(peak.point_style.as_deref(), Some("DIAMOND"));
+        assert_eq!(peak.point_size, Some(12.0));
+        assert_eq!(peak.point_opacity, Some(0.5));
+        assert_eq!(peak.show_label, Some(true));
+        assert_eq!(peak.label.as_deref(), Some("Peak"));
+        assert_eq!(peak.label_scale, Some(1.5));
+        assert_eq!(peak.label_orientation.as_deref(), Some("ABOVE"));
+        assert!(expressions
+            .iter()
+            .find(|expression| expression.id == "bare")
+            .unwrap()
+            .point
+            .is_some());
+        assert_eq!(
+            expressions
+                .iter()
+                .find(|expression| expression.id == "curve")
+                .unwrap()
+                .label
+                .as_deref(),
+            Some("curve")
+        );
+        assert!(!result
+            .diagnostics
+            .iter()
+            .any(|entry| entry.code == "W_NATIVE_STYLE_UNSUPPORTED"));
+    }
+
+    #[test]
+    fn rejects_dependent_points_in_the_native_renderer() {
+        let result = sample_native_desmos_dsl("@moving: P=(x,x^2)", -1.0, 1.0, -1.0, 1.0, 3);
+
         assert!(!result.ok);
-        assert!(result.diagnostics.iter().any(|entry| {
-            entry.code == "E_NATIVE_UNSUPPORTED" && entry.id.as_deref() == Some("values")
-        }));
+        assert!(result
+            .diagnostics
+            .iter()
+            .any(|entry| entry.code == "E_NATIVE_EXPRESSION"
+                && entry.id.as_deref() == Some("moving")));
+    }
+
+    #[test]
+    fn samples_functions_of_y_over_the_vertical_viewport_range() {
+        let result = sample_native_desmos_dsl(
+            "@assigned: x=cos y\n@implicit: cos y",
+            -10.0,
+            10.0,
+            -std::f64::consts::PI,
+            std::f64::consts::PI,
+            3,
+        );
+
+        assert!(result.ok, "{:?}", result.diagnostics);
+        assert!(result
+            .samples
+            .iter()
+            .all(|sample| sample.independent_variable == "y"));
+        assert!((result.samples[0].values[0].unwrap() + 1.0).abs() < 1e-12);
+        assert!((result.samples[0].values[1].unwrap() - 1.0).abs() < 1e-12);
+        assert!((result.samples[0].values[2].unwrap() + 1.0).abs() < 1e-12);
+        assert!(result
+            .output
+            .unwrap()
+            .expressions
+            .iter()
+            .all(|expression| expression.independent_variable == Some("y")));
+    }
+
+    #[test]
+    fn samples_parametric_and_polar_curves_over_their_domains() {
+        let result = sample_native_desmos_dsl(
+            "@circle [parametricDomain=(0,2\\pi), color=#12ab34]: \\left(\\cos(t),\\sin(t)\\right)\n@polar [polarDomain=(0,2\\pi)]: r=2",
+            -3.0,
+            3.0,
+            -3.0,
+            3.0,
+            5,
+        );
+
+        assert!(result.ok, "{:?}", result.diagnostics);
+        assert_eq!(result.samples.len(), 0);
+        assert_eq!(result.paths.len(), 2);
+        assert_eq!(result.paths[0].kind, "parametric");
+        assert_eq!(result.paths[0].points.len(), 5);
+        assert_eq!(
+            result.paths[0].points[0],
+            Some(super::NativePoint { x: 1.0, y: 0.0 })
+        );
+        assert!(result.paths[0].points[1].as_ref().unwrap().x.abs() < 1e-12);
+        assert!((result.paths[0].points[1].as_ref().unwrap().y - 1.0).abs() < 1e-12);
+        assert_eq!(result.paths[1].kind, "polar");
+        assert!((result.paths[1].points[0].as_ref().unwrap().x - 2.0).abs() < 1e-12);
+        assert!(result.paths[1].points[0].as_ref().unwrap().y.abs() < 1e-12);
+        assert!((result.paths[1].points[2].as_ref().unwrap().x + 2.0).abs() < 1e-12);
+
+        let expressions = &result.output.unwrap().expressions;
+        assert_eq!(expressions[0].curve_kind, Some("parametric"));
+        assert_eq!(
+            expressions[0].domain,
+            Some(super::NativeCurveDomain {
+                min: 0.0,
+                max: 2.0 * std::f64::consts::PI,
+            })
+        );
+        assert_eq!(expressions[1].curve_kind, Some("polar"));
+    }
+
+    #[test]
+    fn samples_surfaces_in_3d_mode_with_plane_metadata_and_log_domains() {
+        let source = "@surface [xDomain=(1,100), yDomain=(1,100), color=#14748a]: z=x+y\n@curve [plane=xz]: y=x";
+        let result = super::sample_native_desmos_dsl(
+            source,
+            1.0,
+            100.0,
+            1.0,
+            100.0,
+            1024,
+            super::NativeSampleOptions {
+                variable_overrides: &HashMap::new(),
+                use_document_bounds: false,
+                is_3d: true,
+                plane: "xy",
+                x_log_scale: true,
+                y_log_scale: false,
+                z_log_scale: false,
+            },
+        );
+
+        assert!(result.ok, "{:?}", result.diagnostics);
+        let surface = &result.surfaces[0];
+        assert_eq!(surface.x_values.len(), 32);
+        assert_eq!(surface.y_values.len(), 32);
+        assert!((surface.x_values[16] - 10.0).abs() < 1.0);
+        assert_eq!(surface.z_values.len(), 32 * 32);
+        assert_eq!(surface.z_values[0], Some(2.0));
+        let graph = result.output.unwrap();
+        assert_eq!(
+            graph
+                .expressions
+                .iter()
+                .find(|expression| expression.id == "curve")
+                .and_then(|expression| expression.plane.as_deref()),
+            Some("xz")
+        );
+
+        let two_d = super::compile_native_desmos_dsl("@surface: z=x+y");
+        assert!(!two_d.ok);
+        assert!(two_d
+            .diagnostics
+            .iter()
+            .any(|entry| entry.code == "E_NATIVE_3D_MODE"));
+    }
+
+    #[test]
+    fn supports_shared_variables_in_parametric_and_latex_theta_in_polar_curves() {
+        let result = sample_native_desmos_dsl(
+            "@a: a=2\n@line [parametricDomain=(0,1)]: \\left(a\\cdot t,t\\right)\n@rose [polarDomain=(0,2\\pi)]: r=a\\cos(3\\theta)",
+            -3.0,
+            3.0,
+            -3.0,
+            3.0,
+            3,
+        );
+
+        assert!(result.ok, "{:?}", result.diagnostics);
+        assert_eq!(result.paths.len(), 2);
+        assert_eq!(
+            result.paths[0].points,
+            vec![
+                Some(super::NativePoint { x: 0.0, y: 0.0 }),
+                Some(super::NativePoint { x: 1.0, y: 0.5 }),
+                Some(super::NativePoint { x: 2.0, y: 1.0 }),
+            ]
+        );
+        assert!((result.paths[1].points[0].as_ref().unwrap().x - 2.0).abs() < 1e-12);
+        assert!(result.paths[1].points[1].as_ref().unwrap().x.is_finite());
+    }
+
+    #[test]
+    fn rejects_invalid_curve_domains_parameter_conflicts_and_non_pair_inputs() {
+        for (source, expected_code) in [
+            (
+                "@curve [parametricDomain=(2,1)]: \\left(t,t\\right)",
+                "E_NATIVE_CURVE_DOMAIN",
+            ),
+            (
+                "@t: t=1\n@curve [parametricDomain=(0,1)]: \\left(t,t\\right)",
+                "E_NATIVE_PARAMETER_DEFINITION",
+            ),
+            (
+                "@curve [parametricDomain=(0,1)]: t^2",
+                "E_NATIVE_PARAMETRIC",
+            ),
+            (
+                "@curve [polarDomain=(0,1)]: y=\\cos(\\theta)",
+                "E_NATIVE_POLAR",
+            ),
+        ] {
+            let result = sample_native_desmos_dsl(source, -1.0, 1.0, -1.0, 1.0, 3);
+            assert!(!result.ok, "unexpectedly accepted {source}");
+            assert!(result
+                .diagnostics
+                .iter()
+                .any(|entry| entry.code == expected_code));
+        }
+    }
+
+    #[test]
+    fn resampling_uses_the_current_viewport_after_applying_dsl_bounds() {
+        let result = super::sample_native_desmos_dsl(
+            "%view x=(-1,1) y=(-5,5)\n@line: y=x",
+            -10.0,
+            10.0,
+            -5.0,
+            5.0,
+            3,
+            super::NativeSampleOptions {
+                variable_overrides: &HashMap::new(),
+                use_document_bounds: false,
+                is_3d: false,
+                plane: "xy",
+                x_log_scale: false,
+                y_log_scale: false,
+                z_log_scale: false,
+            },
+        );
+
+        assert!(result.ok, "{:?}", result.diagnostics);
+        assert_eq!(
+            result.samples[0].values,
+            vec![Some(-10.0), Some(0.0), Some(10.0)]
+        );
+    }
+
+    #[test]
+    fn resolves_shared_definitions_and_samples_slider_overrides() {
+        let source = "@a [slider=(0,5,0.5)]: a=1\n@b: b=2a\n@curve: y=a*x+b";
+        let initial = sample_native_desmos_dsl(source, -1.0, 1.0, -2.0, 2.0, 3);
+
+        assert!(initial.ok, "{:?}", initial.diagnostics);
+        let graph = initial.output.unwrap();
+        assert_eq!(graph.expressions[0].initial_value, Some(1.0));
+        assert_eq!(graph.expressions[1].initial_value, Some(2.0));
+        assert_eq!(initial.samples.len(), 1);
+        assert_eq!(
+            initial.samples[0].values,
+            vec![Some(1.0), Some(2.0), Some(3.0)]
+        );
+
+        let updated = sample_native_desmos_dsl_with_overrides(
+            source,
+            &HashMap::from([("a".to_string(), 3.0)]),
+        );
+        assert!(updated.ok, "{:?}", updated.diagnostics);
+        let updated_graph = updated.output.unwrap();
+        assert_eq!(updated_graph.expressions[0].initial_value, Some(3.0));
+        assert_eq!(updated_graph.expressions[1].initial_value, Some(6.0));
+        assert_eq!(
+            updated.samples[0].values,
+            vec![Some(3.0), Some(6.0), Some(9.0)]
+        );
+    }
+
+    #[test]
+    fn rejects_undefined_circular_and_out_of_range_slider_values() {
+        for (source, overrides, expected_code) in [
+            (
+                "@curve: y=missing*x",
+                HashMap::new(),
+                "E_NATIVE_UNDEFINED_VARIABLE",
+            ),
+            (
+                "@a: a=b+1\n@b: b=a+1",
+                HashMap::new(),
+                "E_NATIVE_VARIABLE_CYCLE",
+            ),
+            (
+                "@a [slider=(0,2)]: a=1",
+                HashMap::from([("a".to_string(), 3.0)]),
+                "E_NATIVE_SLIDER_VALUE",
+            ),
+        ] {
+            let result = sample_native_desmos_dsl_with_overrides(source, &overrides);
+            assert!(!result.ok, "unexpectedly accepted {source}");
+            assert!(result
+                .diagnostics
+                .iter()
+                .any(|entry| entry.code == expected_code));
+        }
+    }
+
+    #[test]
+    fn renders_notes_tables_and_hex_color_curves() {
+        let result = sample_native_desmos_dsl(
+            "%note intro: Sample values are shown as points.\n@curve [color=#12ab34]: y=x\n%table samples\n  col latex=x_1 values=(-1,0,1) points lines\n  col latex=y_1 values=(1,0,1) color=#c45a3d pointStyle=diamond pointSize=6",
+            -2.0, 2.0, -2.0, 2.0, 5,
+        );
+        assert!(result.ok, "{:?}", result.diagnostics);
+        assert_eq!(result.samples.len(), 1);
+        let output = result.output.unwrap();
+
+        let note = output
+            .expressions
+            .iter()
+            .find(|expression| expression.id == "intro")
+            .unwrap();
+        assert_eq!(
+            note.text.as_deref(),
+            Some("Sample values are shown as points.")
+        );
+
+        let curve = output
+            .expressions
+            .iter()
+            .find(|expression| expression.id == "curve")
+            .unwrap();
+        assert_eq!(curve.color.as_deref(), Some("#12ab34"));
+
+        let table = output
+            .expressions
+            .iter()
+            .find(|expression| expression.id == "samples")
+            .unwrap();
+        assert_eq!(
+            table.table_columns.as_ref().unwrap()[1].color.as_deref(),
+            Some("#c45a3d")
+        );
+        let series = &table.table_series.as_ref().unwrap()[0];
+        assert!(series.show_points);
+        assert!(series.show_lines);
+        assert_eq!(
+            series.points,
+            vec![
+                super::NativePoint { x: -1.0, y: 1.0 },
+                super::NativePoint { x: 0.0, y: 0.0 },
+                super::NativePoint { x: 1.0, y: 1.0 },
+            ]
+        );
+        assert_eq!(series.color.as_deref(), Some("#c45a3d"));
+    }
+
+    #[test]
+    fn rejects_table_columns_without_matching_finite_xy_values() {
+        for (source, expected_code) in [
+            (
+                "%table samples\n  col latex=x_1 values=(1,2)\n  col latex=y_1 values=(1)",
+                "E_NATIVE_TABLE_LENGTH",
+            ),
+            (
+                "%table samples\n  col latex=x_1 values=(1,unknown)\n  col latex=y_1 values=(1,2)",
+                "E_NATIVE_TABLE_VALUES",
+            ),
+            (
+                "%table samples\n  col latex=x_1 values=(1,2)",
+                "E_NATIVE_TABLE_PAIR",
+            ),
+        ] {
+            let result = sample_native_desmos_dsl(source, -1.0, 1.0, -1.0, 1.0, 3);
+            assert!(!result.ok, "unexpectedly accepted {source}");
+            assert!(result
+                .diagnostics
+                .iter()
+                .any(|entry| entry.code == expected_code));
+        }
     }
 }
