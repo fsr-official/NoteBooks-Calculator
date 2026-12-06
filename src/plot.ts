@@ -18,11 +18,18 @@ type Expression = {
   initialValue?: number;
   sliderBounds?: { min: number; max: number; step?: number };
   point?: { x: number; y: number };
+  point3?: { x: number; y: number; z: number };
   vector?: { x: number; y: number };
+  vector3?: {
+    from: { x: number; y: number; z: number };
+    to: { x: number; y: number; z: number };
+  };
   transformedVector?: { x: number; y: number };
   lineWidth?: number;
   lineStyle?: "SOLID" | "DASHED" | "DOTTED";
   lineOpacity?: number;
+  fill?: boolean;
+  fillOpacity?: number;
   text?: string;
   tableSeries?: NativeTableSeries[];
   pointStyle?: "POINT" | "OPEN" | "CROSS" | "SQUARE" | "PLUS" | "TRIANGLE" | "DIAMOND" | "STAR";
@@ -35,6 +42,16 @@ type Expression = {
   plane?: "xy" | "xz" | "yz";
 };
 
+type RegionSample = {
+  xValues: Float64Array;
+  lowerValues: Float64Array;
+  upperValues: Float64Array;
+  lowerBoundary: boolean;
+  upperBoundary: boolean;
+  lowerInclusive: boolean;
+  upperInclusive: boolean;
+};
+
 type WorkerResult = {
   revision: number;
   results?: Array<{
@@ -43,8 +60,10 @@ type WorkerResult = {
     variables?: string[];
     samples?: Float64Array;
     path?: Float64Array;
+    pathKind?: "parametric" | "polar" | "implicit" | "sequence";
     plane?: "xy" | "xz" | "yz";
     surface?: Plot3DSample["surface"];
+    region?: RegionSample;
     error?: string;
   }>;
   fatalError?: string;
@@ -66,10 +85,13 @@ export class Plot {
   private expressions: Expression[] = [];
   private samples = new Map<string, Float64Array>();
   private pathSamples = new Map<string, Float64Array>();
+  private pathKinds = new Map<string, "parametric" | "polar" | "implicit" | "sequence">();
   private surfaceSamples = new Map<string, Plot3DSample>();
+  private regionSamples = new Map<string, RegionSample>();
   private is3dMode = false;
   private plane: "xy" | "xz" | "yz" = "xy";
   private axes: Plot3DAxes = { xLogScale: false, yLogScale: false, zLogScale: false };
+  private dslBounds: NativeGraphDocument["bounds"];
   private dslMode = false;
   private dslSource = "";
   private sliderValues: Record<string, number> = {};
@@ -135,10 +157,14 @@ export class Plot {
           lineWidth: expression.lineWidth,
           lineStyle: expression.lineStyle,
           lineOpacity: expression.lineOpacity,
+          fill: expression.fill,
+          fillOpacity: expression.fillOpacity,
           text: expression.text,
           tableSeries: expression.tableSeries,
           point: expression.point,
+          point3: expression.point3,
           vector: expression.vector,
+          vector3: expression.vector3,
           transformedVector: expression.transformedVector,
           pointStyle: expression.pointStyle,
           pointSize: expression.pointSize,
@@ -149,14 +175,15 @@ export class Plot {
           labelOrientation: expression.labelOrientation,
           plane: expression.plane,
         }));
+        this.dslBounds = event.data.graph?.bounds;
         if (this.applyDslBounds) {
           const bounds = event.data.graph?.bounds;
           this.viewport = bounds
             ? {
-                xMin: bounds.left,
-                xMax: bounds.right,
-                yMin: bounds.bottom,
-                yMax: bounds.top,
+                xMin: bounds.left ?? this.viewport.xMin,
+                xMax: bounds.right ?? this.viewport.xMax,
+                yMin: bounds.bottom ?? this.viewport.yMin,
+                yMax: bounds.top ?? this.viewport.yMax,
               }
             : { ...initialViewport };
           this.applyDslBounds = false;
@@ -176,15 +203,21 @@ export class Plot {
       this.onExpressionVariables(variables);
       this.samples.clear();
       this.pathSamples.clear();
+      this.pathKinds.clear();
       this.surfaceSamples.clear();
+      this.regionSamples.clear();
       for (const result of event.data.results ?? []) {
         const expression = this.expressions.find((item) => item.id === result.id);
         if (expression && result.independentVariable) {
           expression.independentVariable = result.independentVariable;
         }
         if (result.samples) this.samples.set(result.id, result.samples);
-        if (result.path) this.pathSamples.set(result.id, result.path);
+        if (result.path) {
+          this.pathSamples.set(result.id, result.path);
+          if (result.pathKind) this.pathKinds.set(result.id, result.pathKind);
+        }
         if (result.surface) this.surfaceSamples.set(result.id, result);
+        if (result.region) this.regionSamples.set(result.id, result.region);
         if (expression && result.plane) expression.plane = result.plane;
         if (result.error) diagnostics.set(result.id, result.error);
       }
@@ -211,6 +244,7 @@ export class Plot {
   setExpressions(expressions: Expression[]): void {
     this.dslMode = false;
     this.dslSource = "";
+    this.dslBounds = undefined;
     this.sliderValues = {};
     this.applyDslBounds = false;
     this.expressions = expressions;
@@ -218,6 +252,7 @@ export class Plot {
     this.samples.clear();
     this.pathSamples.clear();
     this.surfaceSamples.clear();
+    this.regionSamples.clear();
     this.revision += 1;
     this.draw();
     if (this.pendingTimer !== undefined) window.clearTimeout(this.pendingTimer);
@@ -239,6 +274,7 @@ export class Plot {
     this.samples.clear();
     this.pathSamples.clear();
     this.surfaceSamples.clear();
+    this.regionSamples.clear();
     this.revision += 1;
     this.draw();
     if (this.pendingTimer !== undefined) window.clearTimeout(this.pendingTimer);
@@ -442,6 +478,7 @@ export class Plot {
         this.viewport,
         this.plane,
         this.axes,
+        this.dslBounds,
       );
       return;
     }
@@ -476,15 +513,34 @@ export class Plot {
         }
         continue;
       }
+      const region = this.regionSamples.get(expression.id);
+      if (region) {
+        this.drawRegion(region, expression);
+        if (expression.showLabel && expression.label) {
+          this.drawRegionLabel(region, expression);
+        }
+        continue;
+      }
       const path = this.pathSamples.get(expression.id);
       if (path) {
-        this.drawPathCurve(
-          path,
-          expression.color,
-          expression.lineWidth,
-          expression.lineStyle,
-          expression.lineOpacity,
-        );
+        if (this.pathKinds.get(expression.id) === "sequence") {
+          const pointExpression = { ...expression, showLabel: false };
+          for (let index = 0; index + 1 < path.length; index += 2) {
+            const x = path[index];
+            const y = path[index + 1];
+            if (Number.isFinite(x) && Number.isFinite(y)) {
+              this.drawPoint(pointExpression, { x, y });
+            }
+          }
+        } else {
+          this.drawPathCurve(
+            path,
+            expression.color,
+            expression.lineWidth,
+            expression.lineStyle,
+            expression.lineOpacity,
+          );
+        }
         if (expression.showLabel && expression.label) {
           this.drawPathLabel(path, expression);
         }
@@ -506,6 +562,111 @@ export class Plot {
       }
     }
     context.restore();
+  }
+
+  private drawRegion(region: RegionSample, expression: Expression): void {
+    const { context, viewport, width, height } = this;
+    const count = Math.min(
+      region.xValues.length,
+      region.lowerValues.length,
+      region.upperValues.length,
+    );
+    if (count < 2) return;
+
+    if (expression.fill !== false) {
+      context.save();
+      context.fillStyle = expression.color;
+      context.globalAlpha = expression.fillOpacity ?? 0.22;
+      let segmentStart = -1;
+      const fillSegment = (segmentEnd: number) => {
+        if (segmentEnd - segmentStart < 1) return;
+        const clampY = (value: number) => Math.max(viewport.yMin, Math.min(viewport.yMax, value));
+        const lowerStart = worldToScreen(
+          region.xValues[segmentStart],
+          clampY(region.lowerValues[segmentStart]),
+          viewport,
+          width,
+          height,
+        );
+        context.beginPath();
+        context.moveTo(lowerStart.x, lowerStart.y);
+        for (let index = segmentStart + 1; index <= segmentEnd; index += 1) {
+          const point = worldToScreen(
+            region.xValues[index],
+            clampY(region.lowerValues[index]),
+            viewport,
+            width,
+            height,
+          );
+          context.lineTo(point.x, point.y);
+        }
+        for (let index = segmentEnd; index >= segmentStart; index -= 1) {
+          const point = worldToScreen(
+            region.xValues[index],
+            clampY(region.upperValues[index]),
+            viewport,
+            width,
+            height,
+          );
+          context.lineTo(point.x, point.y);
+        }
+        context.closePath();
+        context.fill();
+      };
+
+      for (let index = 0; index <= count; index += 1) {
+        const valid = index < count &&
+          Number.isFinite(region.xValues[index]) &&
+          Number.isFinite(region.lowerValues[index]) &&
+          Number.isFinite(region.upperValues[index]) &&
+          region.lowerValues[index] <= region.upperValues[index];
+        if (valid) {
+          if (segmentStart < 0) segmentStart = index;
+        } else if (segmentStart >= 0) {
+          fillSegment(index - 1);
+          segmentStart = -1;
+        }
+      }
+      context.restore();
+    }
+
+    const drawBoundary = (
+      values: Float64Array,
+      visible: boolean,
+      inclusive: boolean,
+    ) => {
+      if (!visible) return;
+      const boundary = Float64Array.from(values, (value) =>
+        Number.isFinite(value) && viewport.yMin <= value && value <= viewport.yMax
+          ? value
+          : Number.NaN,
+      );
+      this.drawCurve(
+        boundary,
+        expression.color,
+        expression.lineWidth,
+        inclusive ? expression.lineStyle : "DASHED",
+        expression.lineOpacity,
+      );
+    };
+    drawBoundary(region.lowerValues, region.lowerBoundary, region.lowerInclusive);
+    drawBoundary(region.upperValues, region.upperBoundary, region.upperInclusive);
+  }
+
+  private drawRegionLabel(region: RegionSample, expression: Expression): void {
+    const { viewport, width, height } = this;
+    const values = region.lowerBoundary ? region.lowerValues : region.upperValues;
+    const index = Math.floor(values.length / 2);
+    if (!Number.isFinite(values[index])) return;
+    const point = worldToScreen(region.xValues[index], values[index], viewport, width, height);
+    this.drawLabel(
+      expression.label ?? expression.id,
+      point.x,
+      point.y,
+      expression.labelOrientation ?? "DEFAULT",
+      expression.labelScale ?? 1,
+      expression.color,
+    );
   }
 
   private drawGrid(): void {

@@ -66,7 +66,14 @@ export type GraphDocument = {
   expressions: GraphExpression[];
   options?: Record<string, boolean>;
   settings?: Record<string, string | boolean>;
-  bounds?: { left: number; right: number; bottom: number; top: number };
+  bounds?: {
+    left: number;
+    right: number;
+    bottom: number;
+    top: number;
+    zMin?: number;
+    zMax?: number;
+  };
 };
 
 export type DslDiagnostic = {
@@ -102,6 +109,8 @@ export type NativeTableColumn = {
   lineWidth?: number;
   lineStyle?: "SOLID" | "DASHED" | "DOTTED";
   lineOpacity?: number;
+  fill?: boolean;
+  fillOpacity?: number;
   pointStyle?: "POINT" | "OPEN" | "CROSS" | "SQUARE" | "PLUS" | "TRIANGLE" | "DIAMOND" | "STAR";
   pointSize?: number;
   pointOpacity?: number;
@@ -127,7 +136,7 @@ export type NativeGraphDocument = {
   expressions: Array<{
     id: string;
     latex: string;
-    curveKind?: "parametric" | "polar";
+    curveKind?: "parametric" | "polar" | "implicit" | "inequality";
     domain?: { min: number; max: number };
     xDomain?: { min: number; max: number };
     yDomain?: { min: number; max: number };
@@ -141,8 +150,15 @@ export type NativeGraphDocument = {
     lineWidth?: number;
     lineStyle?: "SOLID" | "DASHED" | "DOTTED";
     lineOpacity?: number;
+    fill?: boolean;
+    fillOpacity?: number;
     point?: { x: number; y: number };
+    point3?: { x: number; y: number; z: number };
     vector?: { x: number; y: number };
+    vector3?: {
+      from: { x: number; y: number; z: number };
+      to: { x: number; y: number; z: number };
+    };
     transformedVector?: { x: number; y: number };
     text?: string;
     tableColumns?: NativeTableColumn[];
@@ -157,7 +173,14 @@ export type NativeGraphDocument = {
     visible: boolean;
   }>;
   settings?: NativeGraphSettings;
-  bounds?: { left: number; right: number; bottom: number; top: number };
+  bounds?: {
+    left: number;
+    right: number;
+    bottom: number;
+    top: number;
+    zMin?: number;
+    zMax?: number;
+  };
 };
 
 export type NativeDslSampleResult =
@@ -171,7 +194,7 @@ export type NativeDslSampleResult =
       }>;
       paths?: Array<{
         id: string;
-        kind: "parametric" | "polar";
+        kind: "parametric" | "polar" | "implicit" | "sequence";
         points: Array<{ x: number; y: number } | null>;
       }>;
       surfaces?: Array<{
@@ -180,12 +203,48 @@ export type NativeDslSampleResult =
         yValues: number[];
         zValues: Array<number | null>;
       }>;
+      regions?: Array<{
+        id: string;
+        xValues: number[];
+        lowerValues: Array<number | null>;
+        upperValues: Array<number | null>;
+        lowerBoundary: boolean;
+        upperBoundary: boolean;
+        lowerInclusive: boolean;
+        upperInclusive: boolean;
+      }>;
       diagnostics: DslDiagnostic[];
     }
   | { ok: false; samples: []; diagnostics: DslDiagnostic[] };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isGraphBounds(value: unknown): value is NonNullable<GraphDocument["bounds"]> {
+  if (!isRecord(value)) return false;
+  const axisPairs = [
+    ["left", "right"],
+    ["bottom", "top"],
+    ["zMin", "zMax"],
+  ] as const;
+  let hasAxisBounds = false;
+  for (const [minimumKey, maximumKey] of axisPairs) {
+    const minimum = value[minimumKey];
+    const maximum = value[maximumKey];
+    if (minimum === undefined && maximum === undefined) continue;
+    if (
+      typeof minimum !== "number" ||
+      !Number.isFinite(minimum) ||
+      typeof maximum !== "number" ||
+      !Number.isFinite(maximum) ||
+      minimum >= maximum
+    ) {
+      return false;
+    }
+    hasAxisBounds = true;
+  }
+  return hasAxisBounds;
 }
 
 function isDiagnostic(value: unknown): value is DslDiagnostic {
@@ -321,15 +380,7 @@ function isGraphDocument(value: unknown): value is GraphDocument {
     return false;
   }
   if (value.bounds !== undefined) {
-    const bounds = value.bounds;
-    if (
-      !isRecord(bounds) ||
-      !["left", "right", "bottom", "top"].every(
-        (key) => typeof bounds[key] === "number",
-      )
-    ) {
-      return false;
-    }
+    if (!isGraphBounds(value.bounds)) return false;
   }
   return true;
 }
@@ -347,7 +398,9 @@ function isNativeGraphDocument(value: unknown): value is NativeGraphDocument {
         typeof expression.latex === "string" &&
         (expression.curveKind === undefined ||
           expression.curveKind === "parametric" ||
-          expression.curveKind === "polar") &&
+        expression.curveKind === "polar" ||
+        expression.curveKind === "implicit" ||
+        expression.curveKind === "inequality") &&
         (expression.domain === undefined ||
           isNativeDomain(expression.domain)) &&
         (expression.xDomain === undefined || isNativeDomain(expression.xDomain)) &&
@@ -390,18 +443,45 @@ function isNativeGraphDocument(value: unknown): value is NativeGraphDocument {
             Number.isFinite(expression.lineOpacity) &&
             expression.lineOpacity >= 0 &&
             expression.lineOpacity <= 1)) &&
+        (expression.fill === undefined || typeof expression.fill === "boolean") &&
+        (expression.fillOpacity === undefined ||
+          (typeof expression.fillOpacity === "number" &&
+            Number.isFinite(expression.fillOpacity) &&
+            expression.fillOpacity >= 0 &&
+            expression.fillOpacity <= 1)) &&
         (expression.point === undefined ||
           (isRecord(expression.point) &&
             typeof expression.point.x === "number" &&
             Number.isFinite(expression.point.x) &&
             typeof expression.point.y === "number" &&
             Number.isFinite(expression.point.y))) &&
+        (expression.point3 === undefined ||
+          (isRecord(expression.point3) &&
+            typeof expression.point3.x === "number" &&
+            Number.isFinite(expression.point3.x) &&
+            typeof expression.point3.y === "number" &&
+            Number.isFinite(expression.point3.y) &&
+            typeof expression.point3.z === "number" &&
+            Number.isFinite(expression.point3.z))) &&
         (expression.vector === undefined ||
           (isRecord(expression.vector) &&
             typeof expression.vector.x === "number" &&
             Number.isFinite(expression.vector.x) &&
             typeof expression.vector.y === "number" &&
             Number.isFinite(expression.vector.y))) &&
+        (expression.vector3 === undefined ||
+          (isRecord(expression.vector3) &&
+            isRecord(expression.vector3.from) &&
+            isRecord(expression.vector3.to) &&
+            [expression.vector3.from, expression.vector3.to].every(
+              (point) =>
+                typeof point.x === "number" &&
+                Number.isFinite(point.x) &&
+                typeof point.y === "number" &&
+                Number.isFinite(point.y) &&
+                typeof point.z === "number" &&
+                Number.isFinite(point.z),
+            ))) &&
         (expression.transformedVector === undefined ||
           (isRecord(expression.transformedVector) &&
             typeof expression.transformedVector.x === "number" &&
@@ -459,13 +539,7 @@ function isNativeGraphDocument(value: unknown): value is NativeGraphDocument {
     }
   }
   if (value.bounds === undefined) return true;
-  const bounds = value.bounds;
-  return (
-    isRecord(bounds) &&
-    ["left", "right", "bottom", "top"].every(
-      (key) => typeof bounds[key] === "number",
-    )
-  );
+  return isGraphBounds(value.bounds);
 }
 
 function isNativeDslSampleResult(value: unknown): value is NativeDslSampleResult {
@@ -497,7 +571,10 @@ function isNativeDslSampleResult(value: unknown): value is NativeDslSampleResult
           (path) =>
             isRecord(path) &&
             typeof path.id === "string" &&
-            (path.kind === "parametric" || path.kind === "polar") &&
+            (path.kind === "parametric" ||
+              path.kind === "polar" ||
+              path.kind === "implicit" ||
+              path.kind === "sequence") &&
             Array.isArray(path.points) &&
             path.points.every(
               (point) =>
@@ -524,6 +601,29 @@ function isNativeDslSampleResult(value: unknown): value is NativeDslSampleResult
             surface.zValues.every(
               (number) => number === null || (typeof number === "number" && Number.isFinite(number)),
             ),
+        ))) &&
+    (value.regions === undefined ||
+      (Array.isArray(value.regions) &&
+        value.regions.every(
+          (region) =>
+            isRecord(region) &&
+            typeof region.id === "string" &&
+            Array.isArray(region.xValues) &&
+            region.xValues.every((number) => typeof number === "number" && Number.isFinite(number)) &&
+            Array.isArray(region.lowerValues) &&
+            region.lowerValues.length === region.xValues.length &&
+            region.lowerValues.every(
+              (number) => number === null || (typeof number === "number" && Number.isFinite(number)),
+            ) &&
+            Array.isArray(region.upperValues) &&
+            region.upperValues.length === region.xValues.length &&
+            region.upperValues.every(
+              (number) => number === null || (typeof number === "number" && Number.isFinite(number)),
+            ) &&
+            typeof region.lowerBoundary === "boolean" &&
+            typeof region.upperBoundary === "boolean" &&
+            typeof region.lowerInclusive === "boolean" &&
+            typeof region.upperInclusive === "boolean",
         )))
   );
 }

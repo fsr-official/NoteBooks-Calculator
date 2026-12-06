@@ -21,9 +21,25 @@ enum Token {
     Slash,
     Caret,
     Equal,
+    NotEqual,
+    Less,
+    LessEqual,
+    Greater,
+    GreaterEqual,
     Open,
     Close,
+    OpenBrace,
+    CloseBrace,
+    Colon,
     Comma,
+    Dot,
+    Underscore,
+    Factorial,
+    AbsOpen,
+    AbsClose,
+    Sum,
+    Integral,
+    Differential(String),
 }
 
 #[derive(Clone, Debug)]
@@ -45,6 +61,56 @@ enum Expr {
         op: Function,
         value: Box<Expr>,
     },
+    Factorial(Box<Expr>),
+    Binomial {
+        n: Box<Expr>,
+        k: Box<Expr>,
+    },
+    MinMax {
+        op: MinMaxOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    Summation {
+        index: String,
+        start: Box<Expr>,
+        end: Box<Expr>,
+        body: Box<Expr>,
+    },
+    Integral {
+        index: String,
+        start: Box<Expr>,
+        end: Box<Expr>,
+        body: Box<Expr>,
+    },
+    UserFunctionCall {
+        name: String,
+        argument: Box<Expr>,
+    },
+    ComparisonChain {
+        operands: Vec<Expr>,
+        operators: Vec<ComparisonOp>,
+    },
+    Piecewise {
+        cases: Vec<(Expr, Expr)>,
+        default: Option<Box<Expr>>,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ComparisonOp {
+    Equal,
+    NotEqual,
+    Less,
+    LessEqual,
+    Greater,
+    GreaterEqual,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum MinMaxOp {
+    Minimum,
+    Maximum,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -120,7 +186,7 @@ impl Function {
             "ceil" => Self::Ceil,
             "round" => Self::Round,
             "trunc" => Self::Trunc,
-            "sign" => Self::Sign,
+            "sign" | "sgn" => Self::Sign,
             _ => return None,
         })
     }
@@ -242,6 +308,341 @@ impl Expr {
                     }
                 }
             }
+            Expr::Factorial(value) => {
+                let value = value.evaluate_with_xy(x, y, variables, degree_mode);
+                if !value.is_finite() || value < 0.0 || value.fract() != 0.0 || value > 170.0 {
+                    return f64::NAN;
+                }
+                (2..=value as u64).fold(1.0, |result, factor| result * factor as f64)
+            }
+            Expr::Binomial { n, k } => {
+                let n = n.evaluate_with_xy(x, y, variables, degree_mode);
+                let k = k.evaluate_with_xy(x, y, variables, degree_mode);
+                if !n.is_finite()
+                    || !k.is_finite()
+                    || n < 0.0
+                    || k < 0.0
+                    || n.fract() != 0.0
+                    || k.fract() != 0.0
+                    || k > n
+                    || n > 10_000.0
+                {
+                    return f64::NAN;
+                }
+                let n = n as u64;
+                let k = (k as u64).min(n - k as u64);
+                (1..=k).fold(1.0, |result, index| {
+                    result * (n - k + index) as f64 / index as f64
+                })
+            }
+            Expr::MinMax { op, left, right } => {
+                let left = left.evaluate_with_xy(x, y, variables, degree_mode);
+                let right = right.evaluate_with_xy(x, y, variables, degree_mode);
+                if !left.is_finite() || !right.is_finite() {
+                    return f64::NAN;
+                }
+                match op {
+                    MinMaxOp::Minimum => left.min(right),
+                    MinMaxOp::Maximum => left.max(right),
+                }
+            }
+            Expr::Summation {
+                index,
+                start,
+                end,
+                body,
+            } => {
+                let start = start.evaluate_with_xy(x, y, variables, degree_mode);
+                let end = end.evaluate_with_xy(x, y, variables, degree_mode);
+                if !start.is_finite()
+                    || !end.is_finite()
+                    || start.fract() != 0.0
+                    || end.fract() != 0.0
+                    || start.abs() > 10_000.0
+                    || end.abs() > 10_000.0
+                    || end - start > 4_096.0
+                {
+                    return f64::NAN;
+                }
+                let mut total = 0.0;
+                let mut scoped_variables = variables.clone();
+                for value in (start as i64)..=(end as i64) {
+                    scoped_variables.insert(index.clone(), value as f64);
+                    let term = body.evaluate_with_xy(x, y, &scoped_variables, degree_mode);
+                    if !term.is_finite() {
+                        return f64::NAN;
+                    }
+                    total += term;
+                    if !total.is_finite() {
+                        return f64::NAN;
+                    }
+                }
+                total
+            }
+            Expr::Integral {
+                index,
+                start,
+                end,
+                body,
+            } => {
+                let start = start.evaluate_with_xy(x, y, variables, degree_mode);
+                let end = end.evaluate_with_xy(x, y, variables, degree_mode);
+                if !start.is_finite() || !end.is_finite() || (end - start).abs() > 1_000_000.0 {
+                    return f64::NAN;
+                }
+                const STEPS: usize = 128;
+                let step = (end - start) / STEPS as f64;
+                let mut scoped_variables = variables.clone();
+                let mut total = 0.0;
+                for sample in 0..=STEPS {
+                    scoped_variables.insert(index.clone(), start + sample as f64 * step);
+                    let value =
+                        body.evaluate_with_xy(x, y, &scoped_variables, degree_mode);
+                    if !value.is_finite() {
+                        return f64::NAN;
+                    }
+                    let weight = if sample == 0 || sample == STEPS {
+                        1.0
+                    } else if sample % 2 == 0 {
+                        2.0
+                    } else {
+                        4.0
+                    };
+                    total += weight * value;
+                }
+                total * step / 3.0
+            }
+            Expr::UserFunctionCall { .. } => f64::NAN,
+            Expr::ComparisonChain {
+                operands,
+                operators,
+            } => {
+                for (index, operator) in operators.iter().enumerate() {
+                    let left = operands[index].evaluate_with_xy(x, y, variables, degree_mode);
+                    let right = operands[index + 1].evaluate_with_xy(x, y, variables, degree_mode);
+                    if !left.is_finite() || !right.is_finite() {
+                        return f64::NAN;
+                    }
+                    let matches = match operator {
+                        ComparisonOp::Equal => left == right,
+                        ComparisonOp::NotEqual => left != right,
+                        ComparisonOp::Less => left < right,
+                        ComparisonOp::LessEqual => left <= right,
+                        ComparisonOp::Greater => left > right,
+                        ComparisonOp::GreaterEqual => left >= right,
+                    };
+                    if !matches {
+                        return 0.0;
+                    }
+                }
+                1.0
+            }
+            Expr::Piecewise { cases, default } => {
+                for (condition, value) in cases {
+                    let condition = condition.evaluate_with_xy(x, y, variables, degree_mode);
+                    if condition.is_finite() && condition != 0.0 {
+                        return value.evaluate_with_xy(x, y, variables, degree_mode);
+                    }
+                }
+                default.as_ref().map_or(f64::NAN, |value| {
+                    value.evaluate_with_xy(x, y, variables, degree_mode)
+                })
+            }
+        }
+    }
+
+    fn substitute_parameter(&self, parameter: &str, argument: &Expr) -> Self {
+        match self {
+            Expr::X if parameter == "x" => argument.clone(),
+            Expr::Y if parameter == "y" => argument.clone(),
+            Expr::Variable(name) if name == parameter => argument.clone(),
+            Expr::Unary { op, value } => Expr::Unary {
+                op: *op,
+                value: Box::new(value.substitute_parameter(parameter, argument)),
+            },
+            Expr::Binary { op, left, right } => Expr::Binary {
+                op: *op,
+                left: Box::new(left.substitute_parameter(parameter, argument)),
+                right: Box::new(right.substitute_parameter(parameter, argument)),
+            },
+            Expr::Function { op, value } => Expr::Function {
+                op: *op,
+                value: Box::new(value.substitute_parameter(parameter, argument)),
+            },
+            Expr::Factorial(value) => Expr::Factorial(Box::new(
+                value.substitute_parameter(parameter, argument),
+            )),
+            Expr::Binomial { n, k } => Expr::Binomial {
+                n: Box::new(n.substitute_parameter(parameter, argument)),
+                k: Box::new(k.substitute_parameter(parameter, argument)),
+            },
+            Expr::MinMax { op, left, right } => Expr::MinMax {
+                op: *op,
+                left: Box::new(left.substitute_parameter(parameter, argument)),
+                right: Box::new(right.substitute_parameter(parameter, argument)),
+            },
+            Expr::Summation {
+                index,
+                start,
+                end,
+                body,
+            } => Expr::Summation {
+                index: index.clone(),
+                start: Box::new(start.substitute_parameter(parameter, argument)),
+                end: Box::new(end.substitute_parameter(parameter, argument)),
+                body: Box::new(if index == parameter {
+                    (**body).clone()
+                } else {
+                    body.substitute_parameter(parameter, argument)
+                }),
+            },
+            Expr::Integral {
+                index,
+                start,
+                end,
+                body,
+            } => Expr::Integral {
+                index: index.clone(),
+                start: Box::new(start.substitute_parameter(parameter, argument)),
+                end: Box::new(end.substitute_parameter(parameter, argument)),
+                body: Box::new(if index == parameter {
+                    (**body).clone()
+                } else {
+                    body.substitute_parameter(parameter, argument)
+                }),
+            },
+            Expr::UserFunctionCall {
+                name,
+                argument: value,
+            } => Expr::UserFunctionCall {
+                name: name.clone(),
+                argument: Box::new(value.substitute_parameter(parameter, argument)),
+            },
+            Expr::ComparisonChain {
+                operands,
+                operators,
+            } => Expr::ComparisonChain {
+                operands: operands
+                    .iter()
+                    .map(|value| value.substitute_parameter(parameter, argument))
+                    .collect(),
+                operators: operators.clone(),
+            },
+            Expr::Piecewise { cases, default } => Expr::Piecewise {
+                cases: cases
+                    .iter()
+                    .map(|(condition, value)| {
+                        (
+                            condition.substitute_parameter(parameter, argument),
+                            value.substitute_parameter(parameter, argument),
+                        )
+                    })
+                    .collect(),
+                default: default
+                    .as_ref()
+                    .map(|value| Box::new(value.substitute_parameter(parameter, argument))),
+            },
+            _ => self.clone(),
+        }
+    }
+
+    fn expand_user_functions(
+        &self,
+        definitions: &HashMap<String, (String, Expr)>,
+        stack: &mut Vec<String>,
+        depth: usize,
+    ) -> Result<Self, ParseError> {
+        if depth > MAX_PARSE_DEPTH {
+            return Err(ParseError::TooDeep);
+        }
+        match self {
+            Expr::UserFunctionCall { name, argument } => {
+                if stack.contains(name) {
+                    return Err(ParseError::Invalid);
+                }
+                let (parameter, body) = definitions.get(name).ok_or(ParseError::Invalid)?;
+                let argument = argument.expand_user_functions(definitions, stack, depth + 1)?;
+                stack.push(name.clone());
+                let expanded = body
+                    .substitute_parameter(parameter, &argument)
+                    .expand_user_functions(definitions, stack, depth + 1);
+                stack.pop();
+                expanded
+            }
+            Expr::Unary { op, value } => Ok(Expr::Unary {
+                op: *op,
+                value: Box::new(value.expand_user_functions(definitions, stack, depth + 1)?),
+            }),
+            Expr::Binary { op, left, right } => Ok(Expr::Binary {
+                op: *op,
+                left: Box::new(left.expand_user_functions(definitions, stack, depth + 1)?),
+                right: Box::new(right.expand_user_functions(definitions, stack, depth + 1)?),
+            }),
+            Expr::Function { op, value } => Ok(Expr::Function {
+                op: *op,
+                value: Box::new(value.expand_user_functions(definitions, stack, depth + 1)?),
+            }),
+            Expr::Factorial(value) => Ok(Expr::Factorial(Box::new(
+                value.expand_user_functions(definitions, stack, depth + 1)?,
+            ))),
+            Expr::Binomial { n, k } => Ok(Expr::Binomial {
+                n: Box::new(n.expand_user_functions(definitions, stack, depth + 1)?),
+                k: Box::new(k.expand_user_functions(definitions, stack, depth + 1)?),
+            }),
+            Expr::MinMax { op, left, right } => Ok(Expr::MinMax {
+                op: *op,
+                left: Box::new(left.expand_user_functions(definitions, stack, depth + 1)?),
+                right: Box::new(right.expand_user_functions(definitions, stack, depth + 1)?),
+            }),
+            Expr::Summation {
+                index,
+                start,
+                end,
+                body,
+            } => Ok(Expr::Summation {
+                index: index.clone(),
+                start: Box::new(start.expand_user_functions(definitions, stack, depth + 1)?),
+                end: Box::new(end.expand_user_functions(definitions, stack, depth + 1)?),
+                body: Box::new(body.expand_user_functions(definitions, stack, depth + 1)?),
+            }),
+            Expr::Integral {
+                index,
+                start,
+                end,
+                body,
+            } => Ok(Expr::Integral {
+                index: index.clone(),
+                start: Box::new(start.expand_user_functions(definitions, stack, depth + 1)?),
+                end: Box::new(end.expand_user_functions(definitions, stack, depth + 1)?),
+                body: Box::new(body.expand_user_functions(definitions, stack, depth + 1)?),
+            }),
+            Expr::ComparisonChain {
+                operands,
+                operators,
+            } => Ok(Expr::ComparisonChain {
+                operands: operands
+                    .iter()
+                    .map(|value| value.expand_user_functions(definitions, stack, depth + 1))
+                    .collect::<Result<_, _>>()?,
+                operators: operators.clone(),
+            }),
+            Expr::Piecewise { cases, default } => Ok(Expr::Piecewise {
+                cases: cases
+                    .iter()
+                    .map(|(condition, value)| {
+                        Ok((
+                            condition.expand_user_functions(definitions, stack, depth + 1)?,
+                            value.expand_user_functions(definitions, stack, depth + 1)?,
+                        ))
+                    })
+                    .collect::<Result<_, ParseError>>()?,
+                default: default
+                    .as_ref()
+                    .map(|value| value.expand_user_functions(definitions, stack, depth + 1))
+                    .transpose()?
+                    .map(Box::new),
+            }),
+            _ => Ok(self.clone()),
         }
     }
 
@@ -250,7 +651,53 @@ impl Expr {
             Expr::Number(_) | Expr::Variable(_) => (false, false),
             Expr::X => (true, false),
             Expr::Y => (false, true),
-            Expr::Unary { value, .. } | Expr::Function { value, .. } => value.variable_usage(),
+            Expr::Unary { value, .. }
+            | Expr::Function { value, .. }
+            | Expr::Factorial(value) => value.variable_usage(),
+            Expr::Binomial { n, k } | Expr::MinMax { left: n, right: k, .. } => {
+                let left = n.variable_usage();
+                let right = k.variable_usage();
+                (left.0 || right.0, left.1 || right.1)
+            }
+            Expr::Summation {
+                start, end, body, ..
+            }
+            | Expr::Integral {
+                start, end, body, ..
+            } => {
+                let start = start.variable_usage();
+                let end = end.variable_usage();
+                let body = body.variable_usage();
+                (
+                    start.0 || end.0 || body.0,
+                    start.1 || end.1 || body.1,
+                )
+            }
+            Expr::UserFunctionCall { argument, .. } => argument.variable_usage(),
+            Expr::ComparisonChain { operands, .. } => {
+                operands.iter().fold((false, false), |usage, value| {
+                    let value_usage = value.variable_usage();
+                    (usage.0 || value_usage.0, usage.1 || value_usage.1)
+                })
+            }
+            Expr::Piecewise { cases, default } => {
+                let mut usage = cases
+                    .iter()
+                    .fold((false, false), |usage, (condition, value)| {
+                        let condition_usage = condition.variable_usage();
+                        let value_usage = value.variable_usage();
+                        (
+                            usage.0 || condition_usage.0 || value_usage.0,
+                            usage.1 || condition_usage.1 || value_usage.1,
+                        )
+                    });
+                if let Some(default) = default {
+                    let default_usage = default.variable_usage();
+                    usage.0 |= default_usage.0;
+                    usage.1 |= default_usage.1;
+                }
+                usage
+            }
             Expr::Binary { left, right, .. } => {
                 let (left_x, left_y) = left.variable_usage();
                 let (right_x, right_y) = right.variable_usage();
@@ -264,8 +711,52 @@ impl Expr {
             Expr::Variable(name) => {
                 variables.insert(name.clone());
             }
-            Expr::Unary { value, .. } | Expr::Function { value, .. } => {
+            Expr::Unary { value, .. }
+            | Expr::Function { value, .. }
+            | Expr::Factorial(value) => {
                 value.referenced_variables(variables);
+            }
+            Expr::Binomial { n, k } => {
+                n.referenced_variables(variables);
+                k.referenced_variables(variables);
+            }
+            Expr::MinMax { left, right, .. } => {
+                left.referenced_variables(variables);
+                right.referenced_variables(variables);
+            }
+            Expr::Summation {
+                index,
+                start,
+                end,
+                body,
+            }
+            | Expr::Integral {
+                index,
+                start,
+                end,
+                body,
+            } => {
+                start.referenced_variables(variables);
+                end.referenced_variables(variables);
+                let mut body_variables = HashSet::new();
+                body.referenced_variables(&mut body_variables);
+                body_variables.remove(index);
+                variables.extend(body_variables);
+            }
+            Expr::UserFunctionCall { argument, .. } => argument.referenced_variables(variables),
+            Expr::ComparisonChain { operands, .. } => {
+                for operand in operands {
+                    operand.referenced_variables(variables);
+                }
+            }
+            Expr::Piecewise { cases, default } => {
+                for (condition, value) in cases {
+                    condition.referenced_variables(variables);
+                    value.referenced_variables(variables);
+                }
+                if let Some(default) = default {
+                    default.referenced_variables(variables);
+                }
             }
             Expr::Binary { left, right, .. } => {
                 left.referenced_variables(variables);
@@ -300,7 +791,9 @@ fn lex_with_mode(source: &str, split_variables: bool) -> Result<Vec<Token>, Pars
             continue;
         }
 
-        if current.is_ascii_digit() || current == b'.' {
+        if current.is_ascii_digit()
+            || (current == b'.' && bytes.get(index + 1).is_some_and(u8::is_ascii_digit))
+        {
             let start = index;
             let mut saw_digit = false;
             while index < bytes.len() && bytes[index].is_ascii_digit() {
@@ -343,6 +836,16 @@ fn lex_with_mode(source: &str, split_variables: bool) -> Result<Vec<Token>, Pars
 
         if current == b'\\' {
             index += 1;
+            if bytes.get(index) == Some(&b'{') {
+                tokens.push(Token::OpenBrace);
+                index += 1;
+                continue;
+            }
+            if bytes.get(index) == Some(&b'}') {
+                tokens.push(Token::CloseBrace);
+                index += 1;
+                continue;
+            }
             if matches!(bytes.get(index), Some(b',' | b';' | b':' | b' ')) {
                 index += 1;
                 continue;
@@ -357,15 +860,66 @@ fn lex_with_mode(source: &str, split_variables: bool) -> Result<Vec<Token>, Pars
             if &source[start..index] == "log" {
                 extend_log_base(bytes, &mut index);
             }
-            let command = &source[start..index];
+            let command = if &source[start..index] == "operatorname" {
+                if bytes.get(index) != Some(&b'{') {
+                    return Err(ParseError::Invalid);
+                }
+                index += 1;
+                let name_start = index;
+                while index < bytes.len() && bytes[index].is_ascii_alphabetic() {
+                    index += 1;
+                }
+                if name_start == index || bytes.get(index) != Some(&b'}') {
+                    return Err(ParseError::Invalid);
+                }
+                let name = &source[name_start..index];
+                index += 1;
+                name
+            } else {
+                &source[start..index]
+            };
+            if command == "log_{10}" || command == "log_10" {
+                tokens.push(Token::Ident("log10".to_string()));
+                continue;
+            }
+            if command == "log_{2}" || command == "log_2" {
+                tokens.push(Token::Ident("log2".to_string()));
+                continue;
+            }
             match command {
-                "left" | "right" => {}
+                "left" => {
+                    if bytes.get(index) == Some(&b'|') {
+                        tokens.push(Token::AbsOpen);
+                        index += 1;
+                    }
+                }
+                "right" => {
+                    if bytes.get(index) == Some(&b'|') {
+                        tokens.push(Token::AbsClose);
+                        index += 1;
+                    }
+                }
                 "cdot" | "times" => tokens.push(Token::Star),
-                "pi" | "tau" | "theta" => tokens.push(Token::Ident(command.to_string())),
+                "ne" => tokens.push(Token::NotEqual),
+                "lt" => tokens.push(Token::Less),
+                "le" | "leq" => tokens.push(Token::LessEqual),
+                "gt" => tokens.push(Token::Greater),
+                "ge" | "geq" => tokens.push(Token::GreaterEqual),
+                "pi" | "tau" | "theta" | "lambda" => tokens.push(Token::Ident(command.to_string())),
+                "alpha" | "beta" | "gamma" | "delta" | "epsilon" | "varepsilon" | "zeta"
+                | "eta" | "vartheta" | "iota" | "kappa" | "mu" | "nu" | "xi" | "omicron"
+                | "varpi" | "rho" | "varrho" | "sigma" | "varsigma" | "upsilon" | "phi"
+                | "varphi" | "chi" | "psi" | "omega" => {
+                    tokens.push(Token::Ident(canonical_greek_name(command).to_string()))
+                }
+                "sum" => tokens.push(Token::Sum),
+                "int" => tokens.push(Token::Integral),
                 "frac" | "sqrt" | "sin" | "cos" | "tan" | "sec" | "csc" | "cot" | "arcsin"
                 | "arccos" | "arctan" | "sinh" | "cosh" | "tanh" | "asinh" | "acosh" | "atanh"
                 | "exp" | "ln" | "log" | "log2" | "log10" | "abs" | "floor" | "ceil" | "round"
-                | "trunc" | "sign" => tokens.push(Token::Ident(command.to_string())),
+                | "trunc" | "sign" | "sgn" | "max" | "min" | "binom" => {
+                    tokens.push(Token::Ident(command.to_string()))
+                }
                 _ => return Err(ParseError::Invalid),
             }
             continue;
@@ -379,11 +933,73 @@ fn lex_with_mode(source: &str, split_variables: bool) -> Result<Vec<Token>, Pars
             if &source[start..index] == "log" {
                 extend_log_base(bytes, &mut index);
             }
-            let identifier = source[start..index].to_ascii_lowercase();
+            let source_identifier = &source[start..index];
+            let normalized_log = match source_identifier {
+                "log_{10}" | "log_10" => Some("log10"),
+                "log_{2}" | "log_2" => Some("log2"),
+                _ => None,
+            };
+            let mut identifier = if let Some(log) = normalized_log {
+                log.to_string()
+            } else if let Some(remainder) = source_identifier.strip_prefix('Y') {
+                format!("Y{}", remainder.to_ascii_lowercase())
+            } else if source_identifier
+                .bytes()
+                .any(|character| character.is_ascii_uppercase())
+            {
+                source_identifier.to_string()
+            } else {
+                source_identifier.to_ascii_lowercase()
+            };
+            if bytes.get(index) == Some(&b'_') {
+                index += 1;
+                let subscript = if bytes.get(index) == Some(&b'{') {
+                    index += 1;
+                    let start = index;
+                    while index < bytes.len()
+                        && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+                    {
+                        index += 1;
+                    }
+                    if start == index || bytes.get(index) != Some(&b'}') {
+                        return Err(ParseError::Invalid);
+                    }
+                    let subscript = source[start..index].to_ascii_lowercase();
+                    index += 1;
+                    subscript
+                } else {
+                    let start = index;
+                    if bytes[index].is_ascii_digit() {
+                        while index < bytes.len() && bytes[index].is_ascii_digit() {
+                            index += 1;
+                        }
+                    } else if bytes[index].is_ascii_alphabetic() {
+                        while index < bytes.len()
+                            && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+                        {
+                            index += 1;
+                        }
+                    }
+                    if start == index {
+                        return Err(ParseError::Invalid);
+                    }
+                    source[start..index].to_ascii_lowercase()
+                };
+                identifier.push('_');
+                identifier.push_str(&subscript);
+            }
             if split_variables {
+                if identifier == "ds" {
+                    tokens.push(Token::Differential("s".to_string()));
+                    continue;
+                }
                 push_mathlive_identifier(&mut tokens, &identifier);
             } else {
-                tokens.push(Token::Ident(identifier));
+                if identifier == "ds" {
+                    tokens.push(Token::Differential("s".to_string()));
+                } else {
+                    tokens.push(Token::Ident(identifier));
+                }
             }
             continue;
         }
@@ -395,9 +1011,29 @@ fn lex_with_mode(source: &str, split_variables: bool) -> Result<Vec<Token>, Pars
             b'/' => Token::Slash,
             b'^' => Token::Caret,
             b'=' => Token::Equal,
-            b'(' | b'{' | b'[' => Token::Open,
-            b')' | b'}' | b']' => Token::Close,
+            b'!' if bytes.get(index + 1) == Some(&b'=') => {
+                index += 1;
+                Token::NotEqual
+            }
+            b'<' if bytes.get(index + 1) == Some(&b'=') => {
+                index += 1;
+                Token::LessEqual
+            }
+            b'>' if bytes.get(index + 1) == Some(&b'=') => {
+                index += 1;
+                Token::GreaterEqual
+            }
+            b'<' => Token::Less,
+            b'>' => Token::Greater,
+            b'(' | b'[' => Token::Open,
+            b')' | b']' => Token::Close,
+            b'{' => Token::OpenBrace,
+            b'}' => Token::CloseBrace,
+            b':' => Token::Colon,
             b',' => Token::Comma,
+            b'.' => Token::Dot,
+            b'_' => Token::Underscore,
+            b'!' => Token::Factorial,
             _ => return Err(ParseError::Invalid),
         };
         tokens.push(token);
@@ -407,6 +1043,18 @@ fn lex_with_mode(source: &str, split_variables: bool) -> Result<Vec<Token>, Pars
     Ok(tokens)
 }
 
+fn canonical_greek_name(name: &str) -> &str {
+    match name {
+        "varepsilon" => "epsilon",
+        "vartheta" => "theta",
+        "varpi" => "pi",
+        "varrho" => "rho",
+        "varsigma" => "sigma",
+        "varphi" => "phi",
+        name => name,
+    }
+}
+
 fn push_mathlive_identifier(tokens: &mut Vec<Token>, identifier: &str) {
     const FUNCTIONS: &[&str] = &[
         "arcsin", "arccos", "arctan", "asinh", "acosh", "atanh", "sin", "cos", "tan", "sec", "csc",
@@ -414,7 +1062,8 @@ fn push_mathlive_identifier(tokens: &mut Vec<Token>, identifier: &str) {
         "ceil", "round", "trunc", "sign", "asin", "acos", "atan",
     ];
 
-    if identifier == "x"
+    if identifier.contains('_')
+        || identifier == "x"
         || identifier == "y"
         || matches!(identifier, "pi" | "tau" | "e")
         || Function::from_name(identifier).is_some()
@@ -462,11 +1111,28 @@ fn push_variable_product(tokens: &mut Vec<Token>, source: &str) {
 struct Parser {
     tokens: Vec<Token>,
     index: usize,
+    user_functions: HashSet<String>,
+    known_variables: HashSet<String>,
 }
 
 impl Parser {
     fn new(tokens: Vec<Token>) -> Self {
-        Self { tokens, index: 0 }
+        Self {
+            tokens,
+            index: 0,
+            user_functions: HashSet::new(),
+            known_variables: HashSet::new(),
+        }
+    }
+
+    fn with_user_functions(mut self, names: &HashSet<String>) -> Self {
+        self.user_functions = names.clone();
+        self
+    }
+
+    fn with_known_variables(mut self, names: &HashSet<String>) -> Self {
+        self.known_variables = names.clone();
+        self
     }
 
     fn parse(mut self) -> Result<Expr, ParseError> {
@@ -494,15 +1160,28 @@ impl Parser {
 
         let mut left = self.parse_prefix(depth + 1)?;
         loop {
-            let (left_binding_power, right_binding_power, operation, implicit) =
+            if self.tokens.get(self.index) == Some(&Token::Factorial) {
+                self.index += 1;
+                left = Expr::Factorial(Box::new(left));
+                continue;
+            }
+            let (left_binding_power, right_binding_power, operation, comparison, implicit) =
                 match self.tokens.get(self.index) {
-                    Some(Token::Plus) => (1, 2, Some(BinaryOp::Add), false),
-                    Some(Token::Minus) => (1, 2, Some(BinaryOp::Subtract), false),
-                    Some(Token::Star) => (3, 4, Some(BinaryOp::Multiply), false),
-                    Some(Token::Slash) => (3, 4, Some(BinaryOp::Divide), false),
-                    Some(Token::Caret) => (5, 5, Some(BinaryOp::Power), false),
+                    Some(Token::Plus) => (1, 2, Some(BinaryOp::Add), None, false),
+                    Some(Token::Minus) => (1, 2, Some(BinaryOp::Subtract), None, false),
+                    Some(Token::Star) => (3, 4, Some(BinaryOp::Multiply), None, false),
+                    Some(Token::Slash) => (3, 4, Some(BinaryOp::Divide), None, false),
+                    Some(Token::Caret) => (5, 5, Some(BinaryOp::Power), None, false),
+                    Some(Token::Equal) => (0, 1, None, Some(ComparisonOp::Equal), false),
+                    Some(Token::NotEqual) => (0, 1, None, Some(ComparisonOp::NotEqual), false),
+                    Some(Token::Less) => (0, 1, None, Some(ComparisonOp::Less), false),
+                    Some(Token::LessEqual) => (0, 1, None, Some(ComparisonOp::LessEqual), false),
+                    Some(Token::Greater) => (0, 1, None, Some(ComparisonOp::Greater), false),
+                    Some(Token::GreaterEqual) => {
+                        (0, 1, None, Some(ComparisonOp::GreaterEqual), false)
+                    }
                     Some(token) if starts_implicit_factor(token) => {
-                        (3, 4, Some(BinaryOp::Multiply), true)
+                        (3, 4, Some(BinaryOp::Multiply), None, true)
                     }
                     _ => break,
                 };
@@ -513,10 +1192,30 @@ impl Parser {
                 self.index += 1;
             }
             let right = self.parse_expression(right_binding_power, depth + 1)?;
-            left = Expr::Binary {
-                op: operation.ok_or(ParseError::Invalid)?,
-                left: Box::new(left),
-                right: Box::new(right),
+            left = if let Some(operator) = comparison {
+                match left {
+                    Expr::ComparisonChain {
+                        mut operands,
+                        mut operators,
+                    } => {
+                        operands.push(right);
+                        operators.push(operator);
+                        Expr::ComparisonChain {
+                            operands,
+                            operators,
+                        }
+                    }
+                    left => Expr::ComparisonChain {
+                        operands: vec![left, right],
+                        operators: vec![operator],
+                    },
+                }
+            } else {
+                Expr::Binary {
+                    op: operation.ok_or(ParseError::Invalid)?,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                }
             };
         }
         Ok(left)
@@ -548,9 +1247,165 @@ impl Parser {
                 self.expect_close()?;
                 Ok(expression)
             }
+            Token::OpenBrace if self.brace_starts_piecewise() => self.parse_piecewise(depth + 1),
+            Token::OpenBrace => {
+                let expression = self.parse_expression(0, depth + 1)?;
+                self.expect_close()?;
+                Ok(expression)
+            }
+            Token::AbsOpen => {
+                let value = self.parse_expression(0, depth + 1)?;
+                if self.tokens.get(self.index) != Some(&Token::AbsClose) {
+                    return Err(ParseError::Invalid);
+                }
+                self.index += 1;
+                Ok(Expr::Function {
+                    op: Function::Abs,
+                    value: Box::new(value),
+                })
+            }
+            Token::Sum => self.parse_sum(depth + 1),
+            Token::Integral => self.parse_integral(depth + 1),
             Token::Ident(name) => self.parse_identifier(&name, depth + 1),
             _ => Err(ParseError::Invalid),
         }
+    }
+
+    fn parse_sum(&mut self, depth: usize) -> Result<Expr, ParseError> {
+        let (index, start, end) = self.parse_aggregate_bounds(depth)?;
+        let body = self.parse_expression(0, depth + 1)?;
+        Ok(Expr::Summation {
+            index,
+            start: Box::new(start),
+            end: Box::new(end),
+            body: Box::new(body),
+        })
+    }
+
+    fn parse_integral(&mut self, depth: usize) -> Result<Expr, ParseError> {
+        if self.tokens.get(self.index) != Some(&Token::Underscore) {
+            return Err(ParseError::Invalid);
+        }
+        self.index += 1;
+        if self.tokens.get(self.index) != Some(&Token::OpenBrace) {
+            return Err(ParseError::Invalid);
+        }
+        self.index += 1;
+        let start = self.parse_expression(0, depth + 1)?;
+        if self.tokens.get(self.index) != Some(&Token::CloseBrace) {
+            return Err(ParseError::Invalid);
+        }
+        self.index += 1;
+        if self.tokens.get(self.index) != Some(&Token::Caret) {
+            return Err(ParseError::Invalid);
+        }
+        self.index += 1;
+        if self.tokens.get(self.index) != Some(&Token::OpenBrace) {
+            return Err(ParseError::Invalid);
+        }
+        self.index += 1;
+        let end = self.parse_expression(0, depth + 1)?;
+        if self.tokens.get(self.index) != Some(&Token::CloseBrace) {
+            return Err(ParseError::Invalid);
+        }
+        self.index += 1;
+        let body = self.parse_expression(0, depth + 1)?;
+        let Some(Token::Differential(index)) = self.tokens.get(self.index).cloned() else {
+            return Err(ParseError::Invalid);
+        };
+        self.index += 1;
+        Ok(Expr::Integral {
+            index,
+            start: Box::new(start),
+            end: Box::new(end),
+            body: Box::new(body),
+        })
+    }
+
+    fn parse_aggregate_bounds(
+        &mut self,
+        depth: usize,
+    ) -> Result<(String, Expr, Expr), ParseError> {
+        if self.tokens.get(self.index) != Some(&Token::Underscore) {
+            return Err(ParseError::Invalid);
+        }
+        self.index += 1;
+        if self.tokens.get(self.index) != Some(&Token::OpenBrace) {
+            return Err(ParseError::Invalid);
+        }
+        self.index += 1;
+        let Some(Token::Ident(index)) = self.tokens.get(self.index).cloned() else {
+            return Err(ParseError::Invalid);
+        };
+        self.index += 1;
+        if self.tokens.get(self.index) != Some(&Token::Equal) {
+            return Err(ParseError::Invalid);
+        }
+        self.index += 1;
+        let start = self.parse_expression(0, depth + 1)?;
+        if self.tokens.get(self.index) != Some(&Token::CloseBrace) {
+            return Err(ParseError::Invalid);
+        }
+        self.index += 1;
+        if self.tokens.get(self.index) != Some(&Token::Caret) {
+            return Err(ParseError::Invalid);
+        }
+        self.index += 1;
+        if self.tokens.get(self.index) != Some(&Token::OpenBrace) {
+            return Err(ParseError::Invalid);
+        }
+        self.index += 1;
+        let end = self.parse_expression(0, depth + 1)?;
+        if self.tokens.get(self.index) != Some(&Token::CloseBrace) {
+            return Err(ParseError::Invalid);
+        }
+        self.index += 1;
+        Ok((index, start, end))
+    }
+
+    fn brace_starts_piecewise(&self) -> bool {
+        let mut nesting = 0;
+        for token in &self.tokens[self.index..] {
+            match token {
+                Token::Open | Token::OpenBrace => nesting += 1,
+                Token::Close | Token::CloseBrace if nesting == 0 => return false,
+                Token::Close | Token::CloseBrace => nesting -= 1,
+                Token::Colon if nesting == 0 => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn parse_piecewise(&mut self, depth: usize) -> Result<Expr, ParseError> {
+        let mut cases = Vec::new();
+        let mut default = None;
+        loop {
+            let first = self.parse_expression(0, depth + 1)?;
+            if self.tokens.get(self.index) == Some(&Token::Colon) {
+                if default.is_some() {
+                    return Err(ParseError::Invalid);
+                }
+                self.index += 1;
+                let value = self.parse_expression(0, depth + 1)?;
+                cases.push((first, value));
+            } else {
+                default = Some(Box::new(first));
+            }
+
+            match self.tokens.get(self.index) {
+                Some(Token::Comma) if default.is_none() => self.index += 1,
+                Some(Token::CloseBrace) => {
+                    self.index += 1;
+                    break;
+                }
+                _ => return Err(ParseError::Invalid),
+            }
+        }
+        if cases.is_empty() {
+            return Err(ParseError::Invalid);
+        }
+        Ok(Expr::Piecewise { cases, default })
     }
 
     fn parse_identifier(&mut self, name: &str, depth: usize) -> Result<Expr, ParseError> {
@@ -559,6 +1414,7 @@ impl Parser {
             "y" => Ok(Expr::Y),
             "pi" => Ok(Expr::Number(std::f64::consts::PI)),
             "tau" => Ok(Expr::Number(std::f64::consts::TAU)),
+            "e" if self.known_variables.contains(name) => Ok(Expr::Variable(name.to_string())),
             "e" => Ok(Expr::Number(std::f64::consts::E)),
             "frac" => {
                 self.expect_open()?;
@@ -573,9 +1429,49 @@ impl Parser {
                     right: Box::new(denominator),
                 })
             }
+            "binom" => {
+                self.expect_open()?;
+                let n = self.parse_expression(0, depth + 1)?;
+                self.expect_close()?;
+                self.expect_open()?;
+                let k = self.parse_expression(0, depth + 1)?;
+                self.expect_close()?;
+                Ok(Expr::Binomial {
+                    n: Box::new(n),
+                    k: Box::new(k),
+                })
+            }
+            "min" | "max" => {
+                self.expect_open()?;
+                let left = self.parse_expression(0, depth + 1)?;
+                if self.tokens.get(self.index) != Some(&Token::Comma) {
+                    return Err(ParseError::Invalid);
+                }
+                self.index += 1;
+                let right = self.parse_expression(0, depth + 1)?;
+                self.expect_close()?;
+                Ok(Expr::MinMax {
+                    op: if name == "min" {
+                        MinMaxOp::Minimum
+                    } else {
+                        MinMaxOp::Maximum
+                    },
+                    left: Box::new(left),
+                    right: Box::new(right),
+                })
+            }
             _ => match Function::from_name(name) {
                 Some(function) => {
-                    let value = if self.tokens.get(self.index) == Some(&Token::Open) {
+                    let exponent = if self.tokens.get(self.index) == Some(&Token::Caret) {
+                        self.index += 1;
+                        Some(self.parse_prefix(depth + 1)?)
+                    } else {
+                        None
+                    };
+                    let value = if matches!(
+                        self.tokens.get(self.index),
+                        Some(Token::Open | Token::OpenBrace)
+                    ) {
                         self.index += 1;
                         let value = self.parse_expression(0, depth + 1)?;
                         self.expect_close()?;
@@ -583,10 +1479,37 @@ impl Parser {
                     } else {
                         self.parse_expression(4, depth + 1)?
                     };
-                    Ok(Expr::Function {
+                    let function = Expr::Function {
                         op: function,
                         value: Box::new(value),
+                    };
+                    Ok(exponent.map_or(function.clone(), |exponent| Expr::Binary {
+                        op: BinaryOp::Power,
+                        left: Box::new(function),
+                        right: Box::new(exponent),
+                    }))
+                }
+                None if self.user_functions.contains(name)
+                    && self.tokens.get(self.index) == Some(&Token::Open) =>
+                {
+                    self.index += 1;
+                    let argument = self.parse_expression(0, depth + 1)?;
+                    self.expect_close()?;
+                    Ok(Expr::UserFunctionCall {
+                        name: name.to_string(),
+                        argument: Box::new(argument),
                     })
+                }
+                None if self.tokens.get(self.index) == Some(&Token::Dot) => {
+                    self.index += 1;
+                    let Some(Token::Ident(component)) = self.tokens.get(self.index).cloned() else {
+                        return Err(ParseError::Invalid);
+                    };
+                    if component != "x" && component != "y" {
+                        return Err(ParseError::Invalid);
+                    }
+                    self.index += 1;
+                    Ok(Expr::Variable(format!("{name}.{component}")))
                 }
                 None => Ok(Expr::Variable(name.to_string())),
             },
@@ -594,7 +1517,10 @@ impl Parser {
     }
 
     fn expect_open(&mut self) -> Result<(), ParseError> {
-        if self.tokens.get(self.index) == Some(&Token::Open) {
+        if matches!(
+            self.tokens.get(self.index),
+            Some(Token::Open | Token::OpenBrace)
+        ) {
             self.index += 1;
             Ok(())
         } else {
@@ -603,7 +1529,10 @@ impl Parser {
     }
 
     fn expect_close(&mut self) -> Result<(), ParseError> {
-        if self.tokens.get(self.index) == Some(&Token::Close) {
+        if matches!(
+            self.tokens.get(self.index),
+            Some(Token::Close | Token::CloseBrace)
+        ) {
             self.index += 1;
             Ok(())
         } else {
@@ -613,15 +1542,107 @@ impl Parser {
 }
 
 fn extend_log_base(bytes: &[u8], index: &mut usize) {
-    if bytes.get(*index) == Some(&b'2') {
-        *index += 1;
-    } else if bytes.get(*index) == Some(&b'1') && bytes.get(*index + 1) == Some(&b'0') {
-        *index += 2;
+    let mut cursor = *index;
+    if bytes.get(cursor) == Some(&b'_') {
+        cursor += 1;
+    }
+    let braced = bytes.get(cursor) == Some(&b'{');
+    if braced {
+        cursor += 1;
+    }
+    let start = cursor;
+    while bytes.get(cursor).is_some_and(u8::is_ascii_digit) {
+        cursor += 1;
+    }
+    let base = &bytes[start..cursor];
+    if braced {
+        if bytes.get(cursor) != Some(&b'}') {
+            return;
+        }
+        cursor += 1;
+    }
+    if matches!(base, b"2" | b"10") {
+        *index = cursor;
     }
 }
 
 fn starts_implicit_factor(token: &Token) -> bool {
-    matches!(token, Token::Number(_) | Token::Ident(_) | Token::Open)
+    matches!(
+        token,
+        Token::Number(_) | Token::Ident(_) | Token::Open | Token::OpenBrace
+    )
+}
+
+fn split_known_variable_product(
+    name: &str,
+    known_variables: &HashSet<String>,
+) -> Option<Vec<String>> {
+    fn split_from(
+        name: &str,
+        offset: usize,
+        known_variables: &[&str],
+        parts: &mut Vec<String>,
+    ) -> bool {
+        if offset == name.len() {
+            return parts.len() > 1;
+        }
+        for variable in known_variables {
+            if name[offset..].starts_with(variable) {
+                parts.push((*variable).to_string());
+                if split_from(name, offset + variable.len(), known_variables, parts) {
+                    return true;
+                }
+                parts.pop();
+            }
+        }
+        false
+    }
+
+    if name.len() < 2 || !name.is_ascii() {
+        return None;
+    }
+    let mut variables: Vec<_> = known_variables
+        .iter()
+        .filter(|variable| variable.len() < name.len())
+        .map(String::as_str)
+        .collect();
+    variables.extend(["x", "y"]);
+    variables.sort_by_key(|variable| std::cmp::Reverse(variable.len()));
+    let mut parts = Vec::new();
+    split_from(name, 0, &variables, &mut parts).then_some(parts)
+}
+
+fn expand_known_variable_products(
+    tokens: Vec<Token>,
+    function_names: &HashSet<String>,
+    variable_names: &HashSet<String>,
+) -> Vec<Token> {
+    let mut expanded = Vec::new();
+    for token in tokens {
+        let Token::Ident(name) = &token else {
+            expanded.push(token);
+            continue;
+        };
+        if function_names.contains(name)
+            || variable_names.contains(name)
+            || matches!(name.as_str(), "x" | "y" | "pi" | "tau" | "e")
+            || Function::from_name(name).is_some()
+        {
+            expanded.push(token);
+            continue;
+        }
+        let Some(parts) = split_known_variable_product(name, variable_names) else {
+            expanded.push(token);
+            continue;
+        };
+        for (index, part) in parts.into_iter().enumerate() {
+            if index > 0 {
+                expanded.push(Token::Star);
+            }
+            expanded.push(Token::Ident(part));
+        }
+    }
+    expanded
 }
 
 fn compile(source: &str) -> Result<Expr, ParseError> {
@@ -630,6 +1651,18 @@ fn compile(source: &str) -> Result<Expr, ParseError> {
 
 fn compile_mathlive(source: &str) -> Result<Expr, ParseError> {
     Parser::new(lex_mathlive(source)?).parse()
+}
+
+fn compile_with_native_symbols(
+    source: &str,
+    function_names: &HashSet<String>,
+    variable_names: &HashSet<String>,
+) -> Result<Expr, ParseError> {
+    let tokens = expand_known_variable_products(lex(source)?, function_names, variable_names);
+    Parser::new(tokens)
+        .with_user_functions(function_names)
+        .with_known_variables(variable_names)
+        .parse()
 }
 
 fn compile_surface(source: &str) -> Result<Expr, ParseError> {
@@ -645,6 +1678,54 @@ fn compile_curve(source: &str) -> Result<(Expr, &'static str), ParseError> {
     compile_curve_with_mode(source, false)
 }
 
+fn curve_axis_assignment(left: &str) -> Option<&'static str> {
+    let normalized = left.replace(r"\ ", "");
+    let left = normalized.trim();
+    for (axis, name) in [("x", "x"), ("y", "y")] {
+        if left == name {
+            return Some(axis);
+        }
+        let Some(subscript) = left.strip_prefix(&format!("{axis}_")) else {
+            continue;
+        };
+        let subscript = subscript
+            .strip_prefix('{')
+            .and_then(|value| value.strip_suffix('}'))
+            .unwrap_or(subscript);
+        if !subscript.is_empty()
+            && subscript
+                .bytes()
+                .all(|character| character.is_ascii_alphanumeric() || character == b'_')
+        {
+            return Some(axis);
+        }
+    }
+    None
+}
+
+fn compile_curve_with_user_functions(
+    source: &str,
+    function_names: &HashSet<String>,
+    variable_names: &HashSet<String>,
+) -> Result<(Expr, &'static str), ParseError> {
+    let source = source.trim();
+    let assignment = source
+        .split_once('=')
+        .and_then(|(left, right)| curve_axis_assignment(left).map(|axis| (axis, right)));
+    let source = assignment.map_or(source, |(_, right)| right);
+    let expression = compile_with_native_symbols(source, function_names, variable_names)?;
+    let (uses_x, uses_y) = expression.variable_usage();
+    let independent_variable = match assignment {
+        Some(("x", _)) if !uses_x => "y",
+        Some(("y", _)) if !uses_y => "x",
+        Some(_) => return Err(ParseError::Invalid),
+        None if uses_x && uses_y => return Err(ParseError::Invalid),
+        None if uses_y => "y",
+        None => "x",
+    };
+    Ok((expression, independent_variable))
+}
+
 fn compile_mathlive_curve(source: &str) -> Result<(Expr, &'static str), ParseError> {
     compile_curve_with_mode(source, true)
 }
@@ -656,11 +1737,7 @@ fn compile_curve_with_mode(
     let source = source.trim();
     let assignment = source
         .split_once('=')
-        .and_then(|(left, right)| match left.trim() {
-            "x" => Some(("x", right)),
-            "y" => Some(("y", right)),
-            _ => None,
-        });
+        .and_then(|(left, right)| curve_axis_assignment(left).map(|axis| (axis, right)));
     let source = assignment.map_or(source, |(_, right)| right);
     let expression = if split_variables {
         compile_mathlive(source)?
@@ -807,6 +1884,7 @@ pub unsafe extern "C" fn sample_dsl(
             samples: Vec::new(),
             paths: Vec::new(),
             surfaces: Vec::new(),
+            regions: Vec::new(),
             diagnostics: vec![desmos_dsl::Diagnostic {
                 phase: "compile",
                 severity: "error",
@@ -825,6 +1903,7 @@ pub unsafe extern "C" fn sample_dsl(
             samples: Vec::new(),
             paths: Vec::new(),
             surfaces: Vec::new(),
+            regions: Vec::new(),
             diagnostics: vec![desmos_dsl::Diagnostic {
                 phase: "compile",
                 severity: "error",
@@ -843,6 +1922,7 @@ pub unsafe extern "C" fn sample_dsl(
             samples: Vec::new(),
             paths: Vec::new(),
             surfaces: Vec::new(),
+            regions: Vec::new(),
             diagnostics: vec![desmos_dsl::Diagnostic {
                 phase: "compile",
                 severity: "error",
@@ -890,6 +1970,7 @@ pub unsafe extern "C" fn sample_dsl(
                         samples: Vec::new(),
                         paths: Vec::new(),
                         surfaces: Vec::new(),
+                        regions: Vec::new(),
                         diagnostics: vec![desmos_dsl::Diagnostic {
                             phase: "compile",
                             severity: "error",
@@ -910,6 +1991,7 @@ pub unsafe extern "C" fn sample_dsl(
                 samples: Vec::new(),
                 paths: Vec::new(),
                 surfaces: Vec::new(),
+                regions: Vec::new(),
                 diagnostics: vec![desmos_dsl::Diagnostic {
                     phase: "compile",
                     severity: "error",
@@ -928,6 +2010,7 @@ pub unsafe extern "C" fn sample_dsl(
                 samples: Vec::new(),
                 paths: Vec::new(),
                 surfaces: Vec::new(),
+                regions: Vec::new(),
                 diagnostics: vec![desmos_dsl::Diagnostic {
                     phase: "compile",
                     severity: "error",
@@ -999,18 +2082,23 @@ pub unsafe extern "C" fn analyze_3d_expression(
         let bytes = unsafe { std::slice::from_raw_parts(expression_pointer, expression_length) };
         let analysis = std::str::from_utf8(bytes).ok().and_then(|source| {
             let source = source.trim();
-            if source.split_once('=').is_some_and(|(left, _)| left.trim() == "z") {
+            if source
+                .split_once('=')
+                .is_some_and(|(left, _)| left.trim() == "z")
+            {
                 compile_surface(source).ok().map(|expression| {
                     let mut variables = HashSet::new();
                     expression.referenced_variables(&mut variables);
                     (expression, "surface", None, variables)
                 })
             } else {
-                compile_mathlive_curve(source).ok().map(|(expression, variable)| {
-                    let mut variables = HashSet::new();
-                    expression.referenced_variables(&mut variables);
-                    (expression, "curve", Some(variable), variables)
-                })
+                compile_mathlive_curve(source)
+                    .ok()
+                    .map(|(expression, variable)| {
+                        let mut variables = HashSet::new();
+                        expression.referenced_variables(&mut variables);
+                        (expression, "curve", Some(variable), variables)
+                    })
             }
         });
         match analysis {
@@ -1246,6 +2334,22 @@ mod tests {
     }
 
     #[test]
+    fn evaluates_aggregate_combinatoric_and_extended_function_notation() {
+        close(evaluate_expression(r"\log_{10}(100)", 0.0).unwrap(), 2.0);
+        close(
+            evaluate_expression(r"\cos^{2}\left(\frac{\pi}{3}\right)", 0.0).unwrap(),
+            0.25,
+        );
+        close(evaluate_expression(r"\left|-5+2\right|", 0.0).unwrap(), 3.0);
+        close(evaluate_expression(r"\binom{6}{2}+3!", 0.0).unwrap(), 21.0);
+        close(evaluate_expression(r"\sum_{k=0}^{3}k", 0.0).unwrap(), 6.0);
+        close(
+            evaluate_expression(r"\int_{0}^{3}(7-2s+3s^2)ds", 0.0).unwrap(),
+            39.0,
+        );
+    }
+
+    #[test]
     fn supports_functions_of_y_with_or_without_an_explicit_x_assignment() {
         let (assigned, axis) = super::compile_curve("x=cos y").unwrap();
         assert_eq!(axis, "y");
@@ -1265,6 +2369,45 @@ mod tests {
 
         assert!(super::compile_curve("x=cos x").is_err());
         assert!(super::compile_curve("x+y").is_err());
+    }
+
+    #[test]
+    fn evaluates_piecewise_curves_with_chained_conditions_and_defaults() {
+        let (gravity_profile, axis) =
+            super::compile_mathlive_curve(r"y=\left\{x<1:9.8x,9.8/x^{2}\right\}").unwrap();
+        assert_eq!(axis, "x");
+        close(gravity_profile.evaluate(0.5), 4.9);
+        close(gravity_profile.evaluate(2.0), 2.45);
+
+        let (bounded_piecewise, _) =
+            super::compile_mathlive_curve(r"y=\left\{0\le x\le 2:x,4\right\}").unwrap();
+        close(bounded_piecewise.evaluate(1.0), 1.0);
+        close(bounded_piecewise.evaluate(3.0), 4.0);
+
+        let (without_default, _) =
+            super::compile_mathlive_curve(r"y=\left\{0\le x\le 2:x\right\}").unwrap();
+        assert!(without_default.evaluate(3.0).is_nan());
+    }
+
+    #[test]
+    fn substitutes_piecewise_function_parameters_and_resolves_variables() {
+        let functions = HashSet::from(["f".to_string()]);
+        let variables = HashSet::from(["a".to_string(), "b".to_string()]);
+        let body = super::compile_with_native_symbols(
+            r"\left\{x\le a:2x,x\le b:2a+(x-a),3a+(x-b)\right\}",
+            &functions,
+            &variables,
+        )
+        .unwrap();
+        let definitions = HashMap::from([("f".to_string(), ("x".to_string(), body))]);
+        let expression = super::compile_with_native_symbols("f(y)", &functions, &variables)
+            .unwrap()
+            .expand_user_functions(&definitions, &mut Vec::new(), 0)
+            .unwrap();
+        let values = HashMap::from([("a".to_string(), 1.0), ("b".to_string(), 2.0)]);
+        close(expression.evaluate_with_variables(0.5, &values, false), 1.0);
+        close(expression.evaluate_with_variables(1.5, &values, false), 2.5);
+        close(expression.evaluate_with_variables(3.0, &values, false), 4.0);
     }
 
     #[test]
@@ -1289,6 +2432,37 @@ mod tests {
                 expected_value,
             );
         }
+    }
+
+    #[test]
+    fn resolves_subscripted_variables_and_slider_names() {
+        for source in ["y=T_{1}x", "y=T_1x"] {
+            let (expression, axis) = super::compile_mathlive_curve(source).unwrap();
+            assert_eq!(axis, "x");
+            let mut variables = HashSet::new();
+            expression.referenced_variables(&mut variables);
+            assert_eq!(variables, HashSet::from(["T_1".to_string()]));
+            close(
+                expression.evaluate_with_variables(
+                    3.0,
+                    &HashMap::from([("T_1".to_string(), 2.0)]),
+                    false,
+                ),
+                6.0,
+            );
+        }
+        let (expression, _) = super::compile_mathlive_curve("y=x_{f_2}x").unwrap();
+        let mut variables = HashSet::new();
+        expression.referenced_variables(&mut variables);
+        assert_eq!(variables, HashSet::from(["x_f_2".to_string()]));
+        close(
+            expression.evaluate_with_variables(
+                3.0,
+                &HashMap::from([("x_f_2".to_string(), 2.0)]),
+                false,
+            ),
+            6.0,
+        );
     }
 
     #[test]

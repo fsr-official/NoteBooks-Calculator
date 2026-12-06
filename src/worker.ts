@@ -54,12 +54,22 @@ type PlotResult = {
   variables?: string[];
   samples?: Float64Array;
   path?: Float64Array;
+  pathKind?: "parametric" | "polar" | "implicit" | "sequence";
   surface?: {
     xValues: Float64Array;
     yValues: Float64Array;
     zValues: Float64Array;
     columns: number;
     rows: number;
+  };
+  region?: {
+    xValues: Float64Array;
+    lowerValues: Float64Array;
+    upperValues: Float64Array;
+    lowerBoundary: boolean;
+    upperBoundary: boolean;
+    lowerInclusive: boolean;
+    upperInclusive: boolean;
   };
   error?: string;
 };
@@ -108,8 +118,9 @@ self.addEventListener("message", async (event: MessageEvent<PlotRequest>) => {
                 request.plane,
               samples: Float64Array.from(values, (value) => value ?? Number.NaN),
             })),
-            ...(result.paths ?? []).map(({ id, points }) => ({
+            ...(result.paths ?? []).map(({ id, kind, points }) => ({
               id,
+              pathKind: kind,
               path: Float64Array.from(
                 points.flatMap((point) => point ? [point.x, point.y] : [Number.NaN, Number.NaN]),
               ),
@@ -128,6 +139,24 @@ self.addEventListener("message", async (event: MessageEvent<PlotRequest>) => {
                 rows: yValues.length,
               },
             })),
+            ...(result.regions ?? []).map((region) => ({
+              id: region.id,
+              region: {
+                xValues: Float64Array.from(region.xValues),
+                lowerValues: Float64Array.from(
+                  region.lowerValues,
+                  (value) => value ?? Number.NaN,
+                ),
+                upperValues: Float64Array.from(
+                  region.upperValues,
+                  (value) => value ?? Number.NaN,
+                ),
+                lowerBoundary: region.lowerBoundary,
+                upperBoundary: region.upperBoundary,
+                lowerInclusive: region.lowerInclusive,
+                upperInclusive: region.upperInclusive,
+              },
+            })),
           ]
         : [];
       const transfer = results.flatMap((item) =>
@@ -139,6 +168,13 @@ self.addEventListener("message", async (event: MessageEvent<PlotRequest>) => {
                 item.surface.xValues.buffer as ArrayBuffer,
                 item.surface.yValues.buffer as ArrayBuffer,
                 item.surface.zValues.buffer as ArrayBuffer,
+              ]
+            : []),
+          ...(item.region
+            ? [
+                item.region.xValues.buffer as ArrayBuffer,
+                item.region.lowerValues.buffer as ArrayBuffer,
+                item.region.upperValues.buffer as ArrayBuffer,
               ]
             : []),
         ],

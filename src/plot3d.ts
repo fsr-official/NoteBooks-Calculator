@@ -9,8 +9,15 @@ export type Plot3DExpression = {
   plane?: "xy" | "xz" | "yz";
   independentVariable?: "x" | "y";
   vector?: { x: number; y: number };
+  vector3?: {
+    from: { x: number; y: number; z: number };
+    to: { x: number; y: number; z: number };
+  };
   transformedVector?: { x: number; y: number };
   point?: { x: number; y: number };
+  point3?: { x: number; y: number; z: number };
+  showLabel?: boolean;
+  label?: string;
   tableSeries?: Array<{
     points: Array<{ x: number; y: number }>;
     visible: boolean;
@@ -150,6 +157,7 @@ export class Plot3D {
   private zScale = 1;
   private zRangeMin = -5;
   private zRangeMax = 5;
+  private zBounds: { zMin?: number; zMax?: number } | undefined;
   private cameraInitialized = false;
   private readonly graphCenter = new THREE.Vector3();
   private cameraDistance = 22;
@@ -198,12 +206,14 @@ export class Plot3D {
     viewport: Viewport,
     plane: "xy" | "xz" | "yz",
     axes: Plot3DAxes,
+    zBounds?: { zMin?: number; zMax?: number },
   ): void {
     this.expressions = expressions;
     this.samples = samples;
     this.viewport = viewport;
     this.plane = plane;
     this.axes = axes;
+    this.zBounds = zBounds;
     this.updateZScale();
     this.drawAxes();
     this.drawExpressions();
@@ -279,19 +289,47 @@ export class Plot3D {
   private updateZScale(): void {
     let zMin = Number.POSITIVE_INFINITY;
     let zMax = Number.NEGATIVE_INFINITY;
+    const includeZ = (value: number) => {
+      const mapped = axisValue(value, this.axes.zLogScale);
+      if (!Number.isFinite(mapped)) return;
+      zMin = Math.min(zMin, mapped);
+      zMax = Math.max(zMax, mapped);
+    };
     for (const sample of this.samples.values()) {
       for (const value of sample.surface?.zValues ?? []) {
-        const mapped = axisValue(value, this.axes.zLogScale);
-        if (!Number.isFinite(mapped)) continue;
-        zMin = Math.min(zMin, mapped);
-        zMax = Math.max(zMax, mapped);
+        includeZ(value);
       }
     }
+    for (const expression of this.expressions) {
+      if (!expression.visible) continue;
+      if (expression.point3) includeZ(expression.point3.z);
+      if (expression.vector3) {
+        includeZ(expression.vector3.from.z);
+        includeZ(expression.vector3.to.z);
+      }
+    }
+    const viewZMin = this.zBounds?.zMin;
+    const viewZMax = this.zBounds?.zMax;
+    const mappedViewMin =
+      viewZMin === undefined ? undefined : axisValue(viewZMin, this.axes.zLogScale);
+    const mappedViewMax =
+      viewZMax === undefined ? undefined : axisValue(viewZMax, this.axes.zLogScale);
     if (!Number.isFinite(zMin) || !Number.isFinite(zMax)) {
-      this.zScale = 1;
-      this.zRangeMin = this.axes.zLogScale ? -1 : -5;
-      this.zRangeMax = this.axes.zLogScale ? 2 : 5;
-      return;
+      if (
+        mappedViewMin !== undefined &&
+        mappedViewMax !== undefined &&
+        Number.isFinite(mappedViewMin) &&
+        Number.isFinite(mappedViewMax) &&
+        mappedViewMin < mappedViewMax
+      ) {
+        zMin = mappedViewMin;
+        zMax = mappedViewMax;
+      } else {
+        this.zScale = 1;
+        this.zRangeMin = this.axes.zLogScale ? -1 : -5;
+        this.zRangeMax = this.axes.zLogScale ? 2 : 5;
+        return;
+      }
     }
     if (!this.axes.zLogScale) {
       zMin = Math.min(0, zMin);
@@ -307,8 +345,14 @@ export class Plot3D {
     const targetSpan = Math.max(1, xSpan, ySpan);
     this.zScale = zSpan > targetSpan ? targetSpan / zSpan : 1;
     const padding = Math.max(0.1, zSpan * 0.06);
-    this.zRangeMin = (zMin - padding) * this.zScale;
-    this.zRangeMax = (zMax + padding) * this.zScale;
+    this.zRangeMin =
+      (mappedViewMin !== undefined && Number.isFinite(mappedViewMin)
+        ? mappedViewMin
+        : zMin - padding) * this.zScale;
+    this.zRangeMax =
+      (mappedViewMax !== undefined && Number.isFinite(mappedViewMax)
+        ? mappedViewMax
+        : zMax + padding) * this.zScale;
   }
 
   private drawAxes(): void {
@@ -464,6 +508,14 @@ export class Plot3D {
           );
         }
       }
+      if (expression.vector3) {
+        this.drawVector3(expression.vector3, expression.color);
+        if (expression.showLabel) {
+          const label = makeLabel(expression.label ?? expression.id, expression.color);
+          label.position.copy(this.point3(expression.vector3.to));
+          this.graphGroup.add(label);
+        }
+      }
       if (expression.point) {
         const point = planePoint(
           expression.point.x,
@@ -478,6 +530,21 @@ export class Plot3D {
         );
         sphere.position.copy(point);
         this.graphGroup.add(sphere);
+      }
+      if (expression.point3) {
+        const point = this.point3(expression.point3);
+        if (![point.x, point.y, point.z].every(Number.isFinite)) continue;
+        const sphere = new THREE.Mesh(
+          new THREE.SphereGeometry(0.09, 12, 8),
+          new THREE.MeshStandardMaterial({ color: expression.color }),
+        );
+        sphere.position.copy(point);
+        this.graphGroup.add(sphere);
+        if (expression.showLabel) {
+          const label = makeLabel(expression.label ?? expression.id, expression.color);
+          label.position.copy(point).add(new THREE.Vector3(0.15, 0.15, 0.15));
+          this.graphGroup.add(label);
+        }
       }
       for (const series of expression.tableSeries ?? []) {
         if (!series.visible) continue;
@@ -568,5 +635,35 @@ export class Plot3D {
     setMaterialOpacity(arrow.line.material, opacity);
     setMaterialOpacity(arrow.cone.material, opacity);
     this.graphGroup.add(arrow);
+  }
+
+  private point3(point: { x: number; y: number; z: number }): THREE.Vector3 {
+    return new THREE.Vector3(
+      axisValue(point.x, this.axes.xLogScale),
+      axisValue(point.y, this.axes.yLogScale),
+      axisValue(point.z, this.axes.zLogScale) * this.zScale,
+    );
+  }
+
+  private drawVector3(
+    vector: NonNullable<Plot3DExpression["vector3"]>,
+    color: string,
+  ): void {
+    const from = this.point3(vector.from);
+    const to = this.point3(vector.to);
+    if (![from.x, from.y, from.z, to.x, to.y, to.z].every(Number.isFinite)) return;
+    const direction = to.clone().sub(from);
+    const length = direction.length();
+    if (length <= 0) return;
+    this.graphGroup.add(
+      new THREE.ArrowHelper(
+        direction.normalize(),
+        from,
+        length,
+        color,
+        Math.min(0.25, length * 0.18),
+        Math.min(0.16, length * 0.12),
+      ),
+    );
   }
 }
