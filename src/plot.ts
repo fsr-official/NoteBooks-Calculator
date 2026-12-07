@@ -39,6 +39,7 @@ import {
   getColorMapColor,
   type ColorMapName,
 } from "./color-maps";
+import { shouldUseDocumentBoundsForDslSampling } from "./dsl-sampling";
 
 export type PlotExpression = {
   id: string;
@@ -587,7 +588,11 @@ export class Plot {
       yMin: this.viewport.yMin,
       yMax: this.viewport.yMax,
       sliderValues: this.sliderValues,
-      useDocumentBounds: !(this.is3dMode && (this.axes.xLogScale || this.axes.yLogScale)),
+      useDocumentBounds: shouldUseDocumentBoundsForDslSampling(
+        this.applyDslBounds,
+        this.is3dMode,
+        this.axes,
+      ),
       sampleCount: Math.min(4096, Math.max(512, Math.ceil(this.width * 1.5))),
       is3d: this.is3dMode,
       xLogScale: this.is3dMode && this.axes.xLogScale,
@@ -1180,7 +1185,11 @@ export class Plot {
         yMin: this.viewport.yMin,
         yMax: this.viewport.yMax,
         sliderValues: this.sliderValues,
-        useDocumentBounds: false,
+        useDocumentBounds: shouldUseDocumentBoundsForDslSampling(
+          this.applyDslBounds,
+          this.is3dMode,
+          this.axes,
+        ),
         sampleCount: Math.min(4096, Math.max(512, Math.ceil(this.width * 1.5))),
         is3d: this.is3dMode,
         xLogScale: this.is3dMode ? this.axes.xLogScale : this.axisScales.x === "log",
