@@ -1,26 +1,55 @@
-# Graphing Calculator Prototype
+# NoteBooks Graphing Calculator
 
-Standalone TypeScript and Rust/WASM graphing-calculator prototype. It does not
-load the Desmos API or send expressions to a server. Existing `desmos/` and
-`mathquill/` directories are research material and are not part of this app.
+An independent, local-first graphing calculator built with TypeScript and
+Rust/WASM. Expressions, imported data, and exports stay in the browser; the app
+does not call the Desmos API or send graph data to a server. This is a
+standalone prototype, not a replacement for the production NoteBooks reader
+or its DSL compiler.
+
+## What it can do
+
+- Plot editable MathLive expressions in 2D and 3D, with pan, zoom, and sliders.
+- Compile native Desmos-style DSL blocks through the Rust/WASM engine. The
+  supported subset and native-only extensions are documented in
+  [DSL_SUPPORT.md](./DSL_SUPPORT.md).
+- Import bounded CSV and NumPy data, and save or load versioned graph JSON.
+- Build multi-panel 2D figures and export vector SVG/PDF or bounded slider
+  animations as GIF.
+- Plot statistical and gridded data, with features and mode limits described
+  below.
+
+The `desmos/` and `mathquill/` directories are research material, not runtime
+dependencies of the calculator.
+
+## Contents
+
+- [Run locally](#run-locally)
+- [Prototype grammar](#prototype-grammar)
+- [Desmos DSL prototype](#desmos-dsl-prototype)
+- [Graph specifications](#graph-specifications)
+- [Figure export](#figure-export)
+- [Local data import](#local-data-import)
+- [Checks](#checks)
 
 ## Run locally
 
-Requirements: Node.js 20.19+ and Rust with the `wasm32-unknown-unknown` target.
+Requirements: Node.js 20.19 or newer, pnpm, and Rust with the
+`wasm32-unknown-unknown` target.
 
 ```sh
 pnpm install
 pnpm run dev
 ```
 
-Open the localhost URL printed by Vite. The page starts with `sin(x)`; add
+The development command builds the WebAssembly engine, then starts Vite on
+localhost. Open the printed URL. The page starts with `sin(x)`; add
 expressions, edit them in MathLive, drag to pan, scroll or pinch to zoom, and
-select Home to reset the view.
+select **Home** to reset the view.
 
 To test on a phone connected to the same trusted Wi-Fi/LAN:
 
 ```sh
-LAN_HOST=100.111.150.48 pnpm run dev:lan --port 4173 --strictPort
+LAN_HOST=192.168.1.50 pnpm run dev:lan --port 4173 --strictPort
 ```
 
 The LAN command binds only to the selected RFC1918 or shared-overlay IPv4
@@ -226,5 +255,10 @@ substantial MPL-2.0 dependency. GIF is the supported animation format for now.
 ```sh
 pnpm test
 pnpm run test:rust
+pnpm run typecheck
 pnpm run build
 ```
+
+`pnpm run build` builds the WebAssembly engine, runs the TypeScript compiler,
+and creates the production bundle. The focused frontend tests and Rust engine
+tests can also be run separately with the commands above.
