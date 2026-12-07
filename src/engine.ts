@@ -97,6 +97,7 @@ export type NativeGraphSettings = {
   xAxisLabel?: string;
   yAxisLabel?: string;
   degreeMode?: boolean;
+  theme?: "PAPER" | "NIGHT" | "MONOCHROME";
 };
 
 export type NativeTableColumn = {
@@ -114,12 +115,19 @@ export type NativeTableColumn = {
   pointStyle?: "POINT" | "OPEN" | "CROSS" | "SQUARE" | "PLUS" | "TRIANGLE" | "DIAMOND" | "STAR";
   pointSize?: number;
   pointOpacity?: number;
+  xError?: number[];
+  yError?: number[];
+  plotType?: "LINE" | "STEP" | "STEM";
+  stepWhere?: "PRE" | "POST" | "MID";
 };
 
 export type NativeTableSeries = {
   xLabel: string;
   yLabel: string;
   points: Array<{ x: number; y: number }>;
+  scalarField?: Array<{ x: number; y: number; value: number }>;
+  vectorField?: Array<{ x: number; y: number; u: number; v: number }>;
+  zLabel?: string;
   color?: string;
   visible: boolean;
   showPoints: boolean;
@@ -130,6 +138,22 @@ export type NativeTableSeries = {
   pointStyle?: NativeTableColumn["pointStyle"];
   pointSize?: number;
   pointOpacity?: number;
+  colorBy?: "X" | "Y";
+  colorMap?: "viridis" | "plasma" | "cividis";
+  showColorbar?: boolean;
+  xErrors?: number[];
+  yErrors?: number[];
+  plotType?: "LINE" | "STEP" | "STEM";
+  stepWhere?: "PRE" | "POST" | "MID";
+  statisticalType?:
+    | "HISTOGRAM"
+    | "BOX"
+    | "VIOLIN"
+    | "HEXBIN"
+    | "CONTOURF"
+    | "QUIVER"
+    | "STREAM";
+  coordinateType?: "TERNARY";
 };
 
 export type NativeGraphDocument = {
@@ -264,6 +288,9 @@ function isDiagnostic(value: unknown): value is DslDiagnostic {
 function isNativeTableColumn(value: unknown): value is NativeTableColumn {
   const lineStyles = ["SOLID", "DASHED", "DOTTED"];
   const pointStyles = ["POINT", "OPEN", "CROSS", "SQUARE", "PLUS", "TRIANGLE", "DIAMOND", "STAR"];
+  const colorMaps = ["viridis", "plasma", "cividis"];
+  const plotTypes = ["LINE", "STEP", "STEM"];
+  const stepPositions = ["PRE", "POST", "MID"];
   return (
     isRecord(value) &&
     typeof value.latex === "string" &&
@@ -294,13 +321,29 @@ function isNativeTableColumn(value: unknown): value is NativeTableColumn {
       (typeof value.pointOpacity === "number" &&
         Number.isFinite(value.pointOpacity) &&
         value.pointOpacity >= 0 &&
-        value.pointOpacity <= 1))
+        value.pointOpacity <= 1)) &&
+    (value.colorBy === undefined || value.colorBy === "X" || value.colorBy === "Y") &&
+    (value.colorMap === undefined ||
+      (typeof value.colorMap === "string" && colorMaps.includes(value.colorMap))) &&
+    (value.showColorbar === undefined || typeof value.showColorbar === "boolean") &&
+    (value.xError === undefined ||
+      (Array.isArray(value.xError) &&
+        value.xError.every((error) => typeof error === "number" && Number.isFinite(error) && error >= 0))) &&
+    (value.yError === undefined ||
+      (Array.isArray(value.yError) &&
+        value.yError.every((error) => typeof error === "number" && Number.isFinite(error) && error >= 0))) &&
+    (value.plotType === undefined ||
+      (typeof value.plotType === "string" && plotTypes.includes(value.plotType))) &&
+    (value.stepWhere === undefined ||
+      (typeof value.stepWhere === "string" && stepPositions.includes(value.stepWhere)))
   );
 }
 
 function isNativeTableSeries(value: unknown): value is NativeTableSeries {
   const lineStyles = ["SOLID", "DASHED", "DOTTED"];
   const pointStyles = ["POINT", "OPEN", "CROSS", "SQUARE", "PLUS", "TRIANGLE", "DIAMOND", "STAR"];
+  const plotTypes = ["LINE", "STEP", "STEM"];
+  const stepPositions = ["PRE", "POST", "MID"];
   return (
     isRecord(value) &&
     typeof value.xLabel === "string" &&
@@ -314,6 +357,35 @@ function isNativeTableSeries(value: unknown): value is NativeTableSeries {
         typeof point.y === "number" &&
         Number.isFinite(point.y),
     ) &&
+    (value.scalarField === undefined ||
+      (Array.isArray(value.scalarField) &&
+        value.scalarField.length <= 100_000 &&
+        value.scalarField.every(
+          (sample) =>
+            isRecord(sample) &&
+            typeof sample.x === "number" &&
+            Number.isFinite(sample.x) &&
+            typeof sample.y === "number" &&
+            Number.isFinite(sample.y) &&
+            typeof sample.value === "number" &&
+            Number.isFinite(sample.value),
+        ))) &&
+    (value.vectorField === undefined ||
+      (Array.isArray(value.vectorField) &&
+        value.vectorField.length <= 100_000 &&
+        value.vectorField.every(
+          (sample) =>
+            isRecord(sample) &&
+            typeof sample.x === "number" &&
+            Number.isFinite(sample.x) &&
+            typeof sample.y === "number" &&
+            Number.isFinite(sample.y) &&
+            typeof sample.u === "number" &&
+            Number.isFinite(sample.u) &&
+            typeof sample.v === "number" &&
+            Number.isFinite(sample.v),
+        ))) &&
+    (value.zLabel === undefined || typeof value.zLabel === "string") &&
     (value.color === undefined || typeof value.color === "string") &&
     typeof value.visible === "boolean" &&
     typeof value.showPoints === "boolean" &&
@@ -339,7 +411,34 @@ function isNativeTableSeries(value: unknown): value is NativeTableSeries {
       (typeof value.pointOpacity === "number" &&
         Number.isFinite(value.pointOpacity) &&
         value.pointOpacity >= 0 &&
-        value.pointOpacity <= 1))
+        value.pointOpacity <= 1)) &&
+    (value.xErrors === undefined ||
+      (Array.isArray(value.xErrors) &&
+        value.xErrors.length === value.points.length &&
+        value.xErrors.every((error) =>
+          typeof error === "number" && Number.isFinite(error) && error >= 0,
+        ))) &&
+    (value.yErrors === undefined ||
+      (Array.isArray(value.yErrors) &&
+        value.yErrors.length === value.points.length &&
+        value.yErrors.every((error) =>
+          typeof error === "number" && Number.isFinite(error) && error >= 0,
+        ))) &&
+    (value.plotType === undefined ||
+      (typeof value.plotType === "string" && plotTypes.includes(value.plotType))) &&
+    (value.statisticalType === undefined ||
+      [
+        "HISTOGRAM",
+        "BOX",
+        "VIOLIN",
+        "HEXBIN",
+        "CONTOURF",
+        "QUIVER",
+        "STREAM",
+      ].includes(String(value.statisticalType))) &&
+    (value.coordinateType === undefined || value.coordinateType === "TERNARY") &&
+    (value.stepWhere === undefined ||
+      (typeof value.stepWhere === "string" && stepPositions.includes(value.stepWhere)))
   );
 }
 
@@ -533,7 +632,10 @@ function isNativeGraphDocument(value: unknown): value is NativeGraphDocument {
           !arrowModes.includes(settings.yAxisArrowMode))) ||
       (settings.xAxisLabel !== undefined && typeof settings.xAxisLabel !== "string") ||
       (settings.yAxisLabel !== undefined && typeof settings.yAxisLabel !== "string") ||
-      (settings.degreeMode !== undefined && typeof settings.degreeMode !== "boolean")
+      (settings.degreeMode !== undefined && typeof settings.degreeMode !== "boolean") ||
+      (settings.theme !== undefined &&
+        (typeof settings.theme !== "string" ||
+          !["PAPER", "NIGHT", "MONOCHROME"].includes(settings.theme)))
     ) {
       return false;
     }

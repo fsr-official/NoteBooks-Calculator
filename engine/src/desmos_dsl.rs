@@ -250,6 +250,14 @@ pub struct NativeTableColumn {
     pub point_size: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub point_opacity: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x_error: Option<Vec<f64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub y_error: Option<Vec<f64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plot_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_where: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -275,6 +283,13 @@ pub struct NativeTableSeries {
     pub point_size: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub point_opacity: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x_errors: Option<Vec<f64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub y_errors: Option<Vec<f64>>,
+    pub plot_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_where: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -304,6 +319,8 @@ pub struct NativeGraphSettings {
     pub y_axis_label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub degree_mode: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -2032,6 +2049,24 @@ fn compile_native_table(
             );
             return None;
         };
+        let parse_error_values = |key: &str| -> Option<Vec<f64>> {
+            raw_column
+                .get(key)
+                .and_then(Value::as_array)
+                .and_then(|values| values.iter().map(Value::as_f64).collect::<Option<Vec<_>>>())
+        };
+        let x_error = parse_error_values("xError");
+        let y_error = parse_error_values("yError");
+        if (raw_column.get("xError").is_some() && x_error.is_none())
+            || (raw_column.get("yError").is_some() && y_error.is_none())
+        {
+            table_error(
+                diagnostics,
+                "E_NATIVE_TABLE_ERROR_VALUES",
+                format!("Table column '{latex}' contains invalid error values."),
+            );
+            return None;
+        }
         if parse_native_table_axis(latex).is_none() {
             table_error(
                 diagnostics,
@@ -2073,6 +2108,16 @@ fn compile_native_table(
                 .map(str::to_string),
             point_size: raw_column.get("pointSize").and_then(Value::as_f64),
             point_opacity: raw_column.get("pointOpacity").and_then(Value::as_f64),
+            x_error,
+            y_error,
+            plot_type: raw_column
+                .get("plotType")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            step_where: raw_column
+                .get("stepWhere")
+                .and_then(Value::as_str)
+                .map(str::to_string),
         });
     }
 
@@ -2118,6 +2163,75 @@ fn compile_native_table(
             );
             return None;
         }
+        if x_column.y_error.is_some() || y_column.x_error.is_some() {
+            table_error(
+                diagnostics,
+                "E_NATIVE_TABLE_ERROR_AXIS",
+                "xError belongs on an x column and yError belongs on a y column.".to_string(),
+            );
+            return None;
+        }
+        let plot_type = match (
+            x_column.plot_type.as_deref(),
+            y_column.plot_type.as_deref(),
+        ) {
+            (Some(x), Some(y)) if x != y => {
+                table_error(
+                    diagnostics,
+                    "E_NATIVE_TABLE_PLOT_TYPE",
+                    "Paired table columns must use the same plotType.".to_string(),
+                );
+                return None;
+            }
+            (Some(value), _) | (_, Some(value)) => value,
+            _ => "LINE",
+        };
+        let step_where = match (
+            x_column.step_where.as_deref(),
+            y_column.step_where.as_deref(),
+        ) {
+            (Some(x), Some(y)) if x != y => {
+                table_error(
+                    diagnostics,
+                    "E_NATIVE_TABLE_STEP_WHERE",
+                    "Paired table columns must use the same stepWhere.".to_string(),
+                );
+                return None;
+            }
+            (Some(value), _) | (_, Some(value)) => Some(value),
+            _ => None,
+        };
+        if step_where.is_some() && plot_type != "STEP" {
+            table_error(
+                diagnostics,
+                "E_NATIVE_TABLE_STEP_WHERE",
+                "stepWhere is only valid when plotType=step.".to_string(),
+            );
+            return None;
+        }
+        for (error_name, errors) in [
+            ("xError", x_column.x_error.as_ref()),
+            ("yError", y_column.y_error.as_ref()),
+        ] {
+            if let Some(errors) = errors {
+                if errors.len() != x_column.values.len() {
+                    table_error(
+                        diagnostics,
+                        "E_NATIVE_TABLE_ERROR_LENGTH",
+                        format!("'{error_name}' must have one value for each table point."),
+                    );
+                    return None;
+                }
+                if errors.iter().any(|error| *error < 0.0) {
+                    table_error(
+                        diagnostics,
+                        "E_NATIVE_TABLE_ERROR_VALUES",
+                        format!("'{error_name}' magnitudes must be non-negative."),
+                    );
+                    return None;
+                }
+            }
+        }
         let points = x_column
             .values
             .iter()
@@ -2140,7 +2254,10 @@ fn compile_native_table(
                 }),
             visible: x_column.visible && y_column.visible,
             show_points: y_column.points.or(x_column.points).unwrap_or(true),
-            show_lines: y_column.lines.or(x_column.lines).unwrap_or(false),
+            show_lines: y_column
+                .lines
+                .or(x_column.lines)
+                .unwrap_or(plot_type == "STEP"),
             line_width: y_column.line_width.or(x_column.line_width),
             line_style: y_column
                 .line_style
@@ -2153,6 +2270,10 @@ fn compile_native_table(
                 .or_else(|| x_column.point_style.clone()),
             point_size: y_column.point_size.or(x_column.point_size),
             point_opacity: y_column.point_opacity.or(x_column.point_opacity),
+            x_errors: x_column.x_error.clone(),
+            y_errors: y_column.y_error.clone(),
+            plot_type: plot_type.to_string(),
+            step_where: step_where.map(str::to_string),
         });
     }
     if let Some(suffix) = y_columns.keys().next() {
@@ -2769,6 +2890,7 @@ fn parse_graph_attributes(
         "xAxisLabel",
         "yAxisLabel",
         "degreeMode",
+        "theme",
     ];
     let allowed: &[&str] = if kind == "options" {
         &option_keys
@@ -2815,6 +2937,29 @@ fn parse_graph_attributes(
                     None,
                     Some(&attr.key),
                 ));
+            }
+        } else if attr.key == "theme" {
+            let value = string_value(&attr.value)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let mapped = match value.as_str() {
+                "paper" => "PAPER",
+                "night" => "NIGHT",
+                "monochrome" => "MONOCHROME",
+                _ => "",
+            };
+            if mapped.is_empty() {
+                diagnostics.push(diagnostic(
+                    "error",
+                    "E_BAD_ENUM",
+                    "Theme must be paper, night, or monochrome.".to_string(),
+                    line,
+                    attr.col,
+                    None,
+                    Some("theme"),
+                ));
+            } else {
+                target.insert(attr.key.clone(), Value::String(mapped.to_string()));
             }
         } else if attr.key.ends_with("ArrowMode") {
             let value = string_value(&attr.value)
@@ -2937,6 +3082,10 @@ fn compile_desmos_dsl_with_mode(source: &str, is_3d: bool) -> CompileResult {
                         "pointStyle",
                         "pointSize",
                         "pointOpacity",
+                        "xError",
+                        "yError",
+                        "plotType",
+                        "stepWhere",
                         "drag",
                         "dragMode",
                     ]
@@ -2994,6 +3143,54 @@ fn compile_desmos_dsl_with_mode(source: &str, is_3d: bool) -> CompileResult {
                                 "error",
                                 "E_BAD_VALUE",
                                 format!("'{key}' must be true or false."),
+                                line_number,
+                                attr.col,
+                                None,
+                                Some(key),
+                            ));
+                        }
+                    } else if key == "xError" || key == "yError" {
+                        let error_values = string_value(&attr.value)
+                            .and_then(parse_tuple)
+                            .and_then(|values| {
+                                values
+                                    .iter()
+                                    .map(|value| parse_native_constant(value, false))
+                                    .collect::<Option<Vec<_>>>()
+                            });
+                        if let Some(values) = error_values {
+                            column.insert(key.to_string(), json!(values));
+                        } else {
+                            diagnostics.push(diagnostic(
+                                "error",
+                                "E_BAD_VALUE",
+                                format!("'{key}' must be a tuple of non-negative numbers."),
+                                line_number,
+                                attr.col,
+                                None,
+                                Some(key),
+                            ));
+                        }
+                    } else if key == "plotType" || key == "stepWhere" {
+                        let value = string_value(&attr.value).map(str::to_ascii_lowercase);
+                        let accepted = if key == "plotType" {
+                            ["line", "step", "stem"].as_slice()
+                        } else {
+                            ["pre", "post", "mid"].as_slice()
+                        };
+                        if let Some(value) =
+                            value.filter(|value| accepted.contains(&value.as_str()))
+                        {
+                            column.insert(key.to_string(), json!(value.to_ascii_uppercase()));
+                        } else {
+                            diagnostics.push(diagnostic(
+                                "error",
+                                "E_BAD_VALUE",
+                                if key == "plotType" {
+                                    "'plotType' must be line, step, or stem.".to_string()
+                                } else {
+                                    "'stepWhere' must be pre, post, or mid.".to_string()
+                                },
                                 line_number,
                                 attr.col,
                                 None,
@@ -5011,6 +5208,7 @@ pub fn compile_native_desmos_dsl_with_mode(source: &str, is_3d: bool) -> NativeC
                     native_settings.y_axis_label = value.as_str().map(str::to_string);
                 }
                 "degreeMode" => native_settings.degree_mode = value.as_bool(),
+                "theme" => native_settings.theme = value.as_str().map(str::to_string),
                 _ => unsupported_settings.push(key.clone()),
             }
         }
@@ -6838,7 +7036,7 @@ y_{net}=\tan\left(\arctan\left(-\frac{Ra_{ang}}{R\left(v_{ang}\right)^{2}}\right
     #[test]
     fn applies_supported_graph_settings_and_keeps_options_explicitly_unsupported() {
         let result = sample_native_desmos_dsl(
-            r#"%settings xAxisArrowMode=both yAxisArrowMode=positive xAxisLabel="time (s)" yAxisLabel=height degreeMode=true
+            r#"%settings xAxisArrowMode=both yAxisArrowMode=positive xAxisLabel="time (s)" yAxisLabel=height degreeMode=true theme=night
 @sine: y=sin(30)"#,
             -1.0,
             1.0,
@@ -6855,6 +7053,7 @@ y_{net}=\tan\left(\arctan\left(-\frac{Ra_{ang}}{R\left(v_{ang}\right)^{2}}\right
         assert_eq!(settings.x_axis_label.as_deref(), Some("time (s)"));
         assert_eq!(settings.y_axis_label.as_deref(), Some("height"));
         assert_eq!(settings.degree_mode, Some(true));
+        assert_eq!(settings.theme.as_deref(), Some("NIGHT"));
         assert!((result.samples[0].values[0].unwrap() - 0.5).abs() < 1e-12);
 
         let options = sample_native_desmos_dsl(
@@ -6873,6 +7072,15 @@ y_{net}=\tan\left(\arctan\left(-\frac{Ra_{ang}}{R\left(v_{ang}\right)^{2}}\right
         assert!(warning.message.contains("keypad"));
         assert!(warning.message.contains("zoomButtons"));
         assert_eq!(warning.field.as_deref(), Some("options"));
+
+        let invalid_theme = compile_desmos_dsl("%settings theme=thermal\n@line: y=x");
+        assert!(!invalid_theme.ok);
+        assert!(
+            invalid_theme
+                .diagnostics
+                .iter()
+                .any(|entry| entry.code == "E_BAD_ENUM")
+        );
     }
 
     #[test]
@@ -7579,7 +7787,7 @@ f(x)=I+Mx^2
     #[test]
     fn renders_notes_tables_and_hex_color_curves() {
         let result = sample_native_desmos_dsl(
-            "%note intro: Sample values are shown as points.\n@curve [color=#12ab34]: y=x\n%table samples\n  col latex=x_1 values=(-1,0,1) points lines\n  col latex=y_1 values=(1,0,1) color=#c45a3d pointStyle=diamond pointSize=6",
+            "%note intro: Sample values are shown as points.\n@curve [color=#12ab34]: y=x\n%table samples\n  col latex=x_1 values=(-1,0,1) points xError=(0.1,0.2,0.3) plotType=step stepWhere=mid\n  col latex=y_1 values=(1,0,1) color=#c45a3d pointStyle=diamond pointSize=6 yError=(0.4,0.5,0.6)\n  col latex=x_2 values=(-1,0,1)\n  col latex=y_2 values=(1,0,1) plotType=stem",
             -2.0, 2.0, -2.0, 2.0, 5,
         );
         assert!(result.ok, "{:?}", result.diagnostics);
@@ -7624,6 +7832,13 @@ f(x)=I+Mx^2
             ]
         );
         assert_eq!(series.color.as_deref(), Some("#c45a3d"));
+        assert_eq!(series.x_errors.as_ref().unwrap(), &vec![0.1, 0.2, 0.3]);
+        assert_eq!(series.y_errors.as_ref().unwrap(), &vec![0.4, 0.5, 0.6]);
+        assert_eq!(series.plot_type, "STEP");
+        assert_eq!(series.step_where.as_deref(), Some("MID"));
+        assert!(series.show_lines);
+        let stem_series = &table.table_series.as_ref().unwrap()[1];
+        assert_eq!(stem_series.plot_type, "STEM");
     }
 
     #[test]
@@ -7640,6 +7855,26 @@ f(x)=I+Mx^2
             (
                 "%table samples\n  col latex=x_1 values=(1,2)",
                 "E_NATIVE_TABLE_PAIR",
+            ),
+            (
+                "%table samples\n  col latex=x_1 values=(1,2) xError=(0.1)\n  col latex=y_1 values=(1,2)",
+                "E_NATIVE_TABLE_ERROR_LENGTH",
+            ),
+            (
+                "%table samples\n  col latex=x_1 values=(1,2)\n  col latex=y_1 values=(1,2) yError=(-0.1,0.2)",
+                "E_NATIVE_TABLE_ERROR_VALUES",
+            ),
+            (
+                "%table samples\n  col latex=x_1 values=(1,2) yError=(0.1,0.2)\n  col latex=y_1 values=(1,2)",
+                "E_NATIVE_TABLE_ERROR_AXIS",
+            ),
+            (
+                "%table samples\n  col latex=x_1 values=(1,2) plotType=step\n  col latex=y_1 values=(1,2) plotType=stem",
+                "E_NATIVE_TABLE_PLOT_TYPE",
+            ),
+            (
+                "%table samples\n  col latex=x_1 values=(1,2) stepWhere=mid\n  col latex=y_1 values=(1,2)",
+                "E_NATIVE_TABLE_STEP_WHERE",
             ),
         ] {
             let result = sample_native_desmos_dsl(source, -1.0, 1.0, -1.0, 1.0, 3);

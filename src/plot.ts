@@ -1,18 +1,51 @@
-import type { Viewport } from "./viewport";
+import type { Viewport, ViewportScales } from "./viewport";
 import type {
   DslDiagnostic,
   NativeGraphDocument,
   NativeGraphSettings,
   NativeTableSeries,
 } from "./engine";
-import { screenToWorld, worldToScreen } from "./viewport";
+import {
+  inverseTransformAxis,
+  screenToWorld,
+  shiftRange,
+  transformAxis,
+  worldToScreen,
+} from "./viewport";
 import type { Plot3DAxes, Plot3DExpression, Plot3D, Plot3DSample } from "./plot3d";
+import {
+  DEFAULT_FIGURE_SIZE,
+  getFigureThemeColors,
+  renderFigureSvg,
+  validateFigureSize,
+  type FigureDocument,
+  type FigurePoint,
+  type FigurePrimitive,
+  type FigureLegendItem,
+  type FigureTheme,
+  type FigureTickDirection,
+} from "./figure";
+import {
+  buildContourfPlot,
+  buildQuiverPlot,
+  buildStatisticalPlot,
+  buildStreamPlot,
+  expandStepPoints,
+  getHexbinCountRange,
+  getScalarFieldRange,
+} from "./series";
+import {
+  colorMapGradient,
+  getColorMapColor,
+  type ColorMapName,
+} from "./color-maps";
 
-type Expression = {
+export type PlotExpression = {
   id: string;
   latex: string;
   color: string;
   visible: boolean;
+  panelIndex?: number;
   independentVariable?: "x" | "y";
   variableName?: string;
   initialValue?: number;
@@ -39,8 +72,39 @@ type Expression = {
   label?: string;
   labelScale?: number;
   labelOrientation?: "DEFAULT" | "ABOVE" | "BELOW" | "LEFT" | "RIGHT";
+  labelArrow?: boolean;
+  labelOffset?: { x: number; y: number };
   plane?: "xy" | "xz" | "yz";
 };
+type Expression = PlotExpression;
+
+function drawAnnotationArrow(
+  context: CanvasRenderingContext2D,
+  anchor: { x: number; y: number },
+  label: { x: number; y: number },
+  color: string,
+): void {
+  const dx = label.x - anchor.x;
+  const dy = label.y - anchor.y;
+  const length = Math.hypot(dx, dy);
+  if (length < 1) return;
+  const ux = dx / length;
+  const uy = dy / length;
+  const headLength = Math.min(7, length * 0.4);
+  const wing = headLength * 0.55;
+  const base = { x: label.x - ux * headLength, y: label.y - uy * headLength };
+  context.save();
+  context.strokeStyle = color;
+  context.lineWidth = 1.2;
+  context.beginPath();
+  context.moveTo(anchor.x, anchor.y);
+  context.lineTo(label.x, label.y);
+  context.moveTo(base.x - uy * wing, base.y + ux * wing);
+  context.lineTo(label.x, label.y);
+  context.lineTo(base.x + uy * wing, base.y - ux * wing);
+  context.stroke();
+  context.restore();
+}
 
 type RegionSample = {
   xValues: Float64Array;
@@ -74,13 +138,165 @@ type WorkerResult = {
 
 const initialViewport: Viewport = { xMin: -10, xMax: 10, yMin: -6, yMax: 6 };
 const dslPalette = ["#14748a", "#c45a3d", "#8a63aa", "#4d7f58", "#bd8b28"];
+const MAX_LEGEND_ITEMS = 16;
+type TableColorScale = {
+  axis: "x" | "y";
+  colorMap: ColorMapName;
+  min: number;
+  max: number;
+  label: string;
+};
+
+function figureLegendItems(expressions: Expression[]): FigureLegendItem[] {
+  return expressions
+    .filter((expression) =>
+      expression.visible &&
+      !expression.variableName &&
+      expression.text === undefined,
+    )
+    .slice(0, MAX_LEGEND_ITEMS)
+    .map((expression) => ({
+      label: (expression.id === "imported-data"
+        ? "Imported data"
+        : expression.label?.trim() || expression.id).slice(0, 80),
+      color: expression.color,
+      width: expression.lineWidth ?? 2.5,
+      dash: expression.lineStyle ?? "SOLID",
+      marker: expression.pointStyle,
+    }));
+}
+
+function tableColorScale(series: NativeTableSeries): TableColorScale | undefined {
+  if (series.colorBy !== "X" && series.colorBy !== "Y") return undefined;
+  const axis = series.colorBy === "X" ? "x" : "y";
+  const label = axis === "x" ? series.xLabel : series.yLabel;
+  if (series.points.length === 0) return undefined;
+  let min = Number.POSITIVE_INFINITY;
+  let max = Number.NEGATIVE_INFINITY;
+  for (const point of series.points) {
+    const value = point[axis];
+    min = Math.min(min, value);
+    max = Math.max(max, value);
+  }
+  return {
+    axis,
+    colorMap: series.colorMap ?? "viridis",
+    min,
+    max,
+    label: label.length > 80 ? `${label.slice(0, 77)}...` : label,
+  };
+}
+
+function colorForTablePoint(
+  point: { x: number; y: number },
+  scale: TableColorScale | undefined,
+): string | undefined {
+  if (!scale) return undefined;
+  const amount = scale.max === scale.min
+    ? 0.5
+    : (point[scale.axis] - scale.min) / (scale.max - scale.min);
+  return getColorMapColor(scale.colorMap, amount);
+}
+
+function figureColorbar(expressions: Expression[]): FigureDocument["colorbar"] {
+  for (const expression of expressions) {
+    for (const series of expression.tableSeries ?? []) {
+      if (!series.visible || !series.showColorbar) continue;
+      if (series.statisticalType === "HEXBIN") {
+        const range = getHexbinCountRange(series.points);
+        return {
+          colorMap: series.colorMap ?? "viridis",
+          min: range.min,
+          max: range.max,
+          label: "Point count",
+        };
+      }
+      if (series.statisticalType === "CONTOURF" && series.scalarField) {
+        const range = getScalarFieldRange(series.scalarField);
+        return {
+          colorMap: series.colorMap ?? "viridis",
+          min: range.min,
+          max: range.max,
+          label: series.zLabel ?? "Field value",
+        };
+      }
+      if (!series.showPoints) continue;
+      const scale = tableColorScale(series);
+      if (!scale) continue;
+      return {
+        colorMap: scale.colorMap,
+        min: scale.min,
+        max: scale.max,
+        label: scale.label,
+      };
+    }
+  }
+  return undefined;
+}
+
+function scientificPlotPrimitives(
+  series: NativeTableSeries,
+  xSpan: number,
+  baseline: number,
+): FigurePrimitive[] {
+  const style = {
+    color: series.color ?? "#087C87",
+    width: series.lineWidth ?? 1.5,
+    dash: series.lineStyle ?? "SOLID",
+    opacity: series.lineOpacity ?? 1,
+  };
+  switch (series.statisticalType) {
+    case "HISTOGRAM":
+    case "BOX":
+    case "VIOLIN":
+    case "HEXBIN":
+      return buildStatisticalPlot(
+        series.points,
+        series.statisticalType,
+        xSpan,
+        baseline,
+        style,
+        series.colorMap,
+      );
+    case "CONTOURF":
+      if (!series.scalarField) {
+        throw new Error("Filled contours require a complete scalar field.");
+      }
+      return buildContourfPlot(series.scalarField, style, series.colorMap);
+    case "QUIVER":
+      if (!series.vectorField) {
+        throw new Error("Quiver plots require a complete vector field.");
+      }
+      return buildQuiverPlot(series.vectorField, style);
+    case "STREAM":
+      if (!series.vectorField) {
+        throw new Error("Stream plots require a complete vector field.");
+      }
+      return buildStreamPlot(series.vectorField, style);
+    default:
+      return [];
+  }
+}
 
 export class Plot {
   private readonly context: CanvasRenderingContext2D;
   private readonly worker: Worker;
   private readonly resizeObserver: ResizeObserver;
+  private readonly figureView: HTMLDivElement;
   private plot3d: Plot3D | undefined;
+  private pendingCameraState:
+    | { position: [number, number, number]; target: [number, number, number] }
+    | undefined;
   private viewport: Viewport = { ...initialViewport };
+  private axisScales: ViewportScales = { x: "linear", y: "linear" };
+  private figureLayout = { rows: 1, columns: 1, gapMm: 0 };
+  private figureSize: { widthMm: number; heightMm: number } = { ...DEFAULT_FIGURE_SIZE };
+  private figureTheme: FigureTheme = "paper";
+  private showGrid = true;
+  private showAxes = true;
+  private showFrame = false;
+  private tickDirection: FigureTickDirection = "none";
+  private showLegend = false;
   private settings: NativeGraphSettings = {};
   private expressions: Expression[] = [];
   private samples = new Map<string, Float64Array>();
@@ -102,6 +318,11 @@ export class Plot {
   private height = 0;
   private destroyed = false;
   private pendingTimer: number | undefined;
+  private readonly renderWaiters = new Set<{
+    resolve: () => void;
+    reject: (error: Error) => void;
+    timeout: number;
+  }>();
   private drag: { x: number; y: number } | undefined;
   private readonly pointers = new Map<number, { x: number; y: number }>();
   private pinch:
@@ -136,10 +357,21 @@ export class Plot {
     this.onDslDiagnostics = onDslDiagnostics;
     this.onDslGraph = onDslGraph;
     this.onExpressionVariables = onExpressionVariables;
+    const plotWrap = canvas.parentElement;
+    if (!plotWrap) throw new Error("The graph canvas must be inside the plot area.");
+    this.figureView = document.createElement("div");
+    this.figureView.className = "figure-view";
+    this.figureView.setAttribute("role", "img");
+    this.figureView.setAttribute("aria-label", "Multi-panel scientific graph");
+    this.figureView.setAttribute("aria-keyshortcuts", "ArrowLeft ArrowRight ArrowUp ArrowDown + - Home");
+    this.figureView.tabIndex = 0;
+    this.figureView.hidden = true;
+    plotWrap.append(this.figureView);
     this.worker = new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
     this.worker.addEventListener("message", (event: MessageEvent<WorkerResult>) => {
       if (event.data.revision !== this.revision) return;
       if (event.data.fatalError) {
+        this.settleRenderWaiters(new Error(event.data.fatalError));
         this.onFatalError(event.data.fatalError);
         return;
       }
@@ -227,6 +459,7 @@ export class Plot {
         this.onDslGraph(event.data.graph);
       }
       this.draw();
+      this.settleRenderWaiters();
     });
 
     canvas.addEventListener("pointerdown", this.onPointerDown);
@@ -235,8 +468,15 @@ export class Plot {
     canvas.addEventListener("pointercancel", this.onPointerUp);
     canvas.addEventListener("keydown", this.onCanvasKeyDown);
     canvas.addEventListener("wheel", this.onWheel, { passive: false });
+    this.figureView.addEventListener("pointerdown", this.onPointerDown);
+    this.figureView.addEventListener("pointermove", this.onPointerMove);
+    this.figureView.addEventListener("pointerup", this.onPointerUp);
+    this.figureView.addEventListener("pointercancel", this.onPointerUp);
+    this.figureView.addEventListener("keydown", this.onCanvasKeyDown);
+    this.figureView.addEventListener("wheel", this.onWheel, { passive: false });
     this.resizeObserver = new ResizeObserver(() => this.resize());
     this.resizeObserver.observe(canvas);
+    this.resizeObserver.observe(this.figureView);
     this.resizeObserver.observe(threeContainer);
     this.resize();
   }
@@ -264,11 +504,71 @@ export class Plot {
     this.draw();
   }
 
-  setDsl(source: string): void {
+  setFigureOptions(
+    layout: { rows: number; columns: number; gapMm: number },
+    axisScales: ViewportScales,
+  ): void {
+    if (
+      !Number.isInteger(layout.rows) ||
+      !Number.isInteger(layout.columns) ||
+      layout.rows < 1 ||
+      layout.columns < 1 ||
+      layout.rows * layout.columns > 4 ||
+      !Number.isFinite(layout.gapMm) ||
+      layout.gapMm < 0
+    ) {
+      throw new Error("Choose a layout between one and four panels.");
+    }
+    this.figureLayout = { ...layout };
+    this.axisScales = { ...axisScales };
+    if (this.axisScales.x === "log" && this.viewport.xMin <= 0) {
+      this.viewport.xMin = 0.1;
+      this.viewport.xMax = Math.max(10, this.viewport.xMax);
+    }
+    if (this.axisScales.y === "log" && this.viewport.yMin <= 0) {
+      this.viewport.yMin = 0.1;
+      this.viewport.yMax = Math.max(10, this.viewport.yMax);
+    }
+    this.draw();
+    this.requestSamples();
+  }
+
+  setFigureSize(size: { widthMm: number; heightMm: number }): void {
+    validateFigureSize(size);
+    this.figureSize = { ...size };
+    this.draw();
+  }
+
+  setFigureTheme(theme: FigureTheme): void {
+    this.figureTheme = theme;
+    this.draw();
+  }
+
+  setAxisAppearance(options: {
+    showGrid: boolean;
+    showAxes: boolean;
+    showFrame: boolean;
+    tickDirection: FigureTickDirection;
+    showLegend: boolean;
+  }): void {
+    this.showGrid = options.showGrid;
+    this.showAxes = options.showAxes;
+    this.showFrame = options.showFrame;
+    this.tickDirection = options.tickDirection;
+    this.showLegend = options.showLegend;
+    this.draw();
+  }
+
+  setDsl(
+    source: string,
+    options: { sliderValues?: Record<string, number>; applyBounds?: boolean } = {},
+  ): void {
     this.dslMode = true;
     this.dslSource = source;
-    this.sliderValues = {};
-    this.applyDslBounds = true;
+    this.figureLayout = { rows: 1, columns: 1, gapMm: 0 };
+    this.axisScales = { x: "linear", y: "linear" };
+    this.sliderValues = { ...options.sliderValues };
+    this.applyDslBounds = options.applyBounds ?? true;
     this.expressions = [];
     this.settings = {};
     this.samples.clear();
@@ -362,12 +662,466 @@ export class Plot {
     this.queueSampling();
   }
 
+  async renderSliderFrame(
+    mode: "dsl" | "expression",
+    name: string,
+    value: number,
+  ): Promise<void> {
+    if (this.is3dMode) throw new Error("GIF animation export is available only in 2D mode.");
+    if (!Number.isFinite(value)) throw new Error("The slider value must be finite.");
+    if (mode === "dsl") {
+      if (!this.dslMode) throw new Error("DSL slider animation is not active.");
+      this.sliderValues[name] = value;
+    } else {
+      if (this.dslMode) throw new Error("Expression slider animation is not active.");
+      this.expressionSliderValues[name] = value;
+    }
+
+    const renderPromise = this.waitForNextRender();
+    this.queueSampling();
+    await renderPromise;
+  }
+
+  async captureAnimationFrame(): Promise<ImageData> {
+    if (this.is3dMode) throw new Error("GIF animation export is available only in 2D mode.");
+
+    const svg = this.figureView.hidden
+      ? undefined
+      : this.figureView.querySelector<SVGSVGElement>("svg");
+    const sourceWidth = svg?.viewBox.baseVal.width || this.canvas.width;
+    const sourceHeight = svg?.viewBox.baseVal.height || this.canvas.height;
+    if (sourceWidth < 1 || sourceHeight < 1) {
+      throw new Error("The graph has no drawable area to capture.");
+    }
+
+    const scale = Math.min(1, 960 / sourceWidth, 720 / sourceHeight);
+    const width = Math.max(1, Math.round(sourceWidth * scale));
+    const height = Math.max(1, Math.round(sourceHeight * scale));
+    const frameCanvas = document.createElement("canvas");
+    frameCanvas.width = width;
+    frameCanvas.height = height;
+    const frameContext = frameCanvas.getContext("2d", { willReadFrequently: true });
+    if (!frameContext) throw new Error("GIF frame capture is not available in this browser.");
+
+    if (svg) {
+      const svgCopy = svg.cloneNode(true) as SVGSVGElement;
+      svgCopy.setAttribute("width", String(sourceWidth));
+      svgCopy.setAttribute("height", String(sourceHeight));
+      const url = URL.createObjectURL(
+        new Blob([new XMLSerializer().serializeToString(svgCopy)], {
+          type: "image/svg+xml;charset=utf-8",
+        }),
+      );
+      const image = new Image();
+      try {
+        image.src = url;
+        await image.decode();
+        frameContext.drawImage(image, 0, 0, width, height);
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    } else {
+      frameContext.drawImage(this.canvas, 0, 0, width, height);
+    }
+    return frameContext.getImageData(0, 0, width, height);
+  }
+
+  setExpressionSliderValues(values: Record<string, number>): void {
+    this.expressionSliderValues = { ...values };
+  }
+
+  getViewportBounds(): Viewport {
+    return { ...this.viewport };
+  }
+
+  get3DState(): {
+    is3d: boolean;
+    plane: "xy" | "xz" | "yz";
+    axes: Plot3DAxes;
+    camera?: { position: [number, number, number]; target: [number, number, number] };
+  } {
+    return {
+      is3d: this.is3dMode,
+      plane: this.plane,
+      axes: { ...this.axes },
+      camera: this.pendingCameraState ?? this.plot3d?.getCameraState(),
+    };
+  }
+
+  setCameraState(
+    state: { position: [number, number, number]; target: [number, number, number] } | undefined,
+  ): void {
+    this.pendingCameraState = state;
+    this.draw();
+  }
+
   resetView(): void {
     if (this.destroyed) return;
-    this.viewport = { ...initialViewport };
+    const positiveXRange = this.is3dMode
+      ? this.axes.xLogScale || (this.plane === "yz" && this.axes.yLogScale)
+      : this.axisScales.x === "log";
+    const positiveYRange = this.is3dMode
+      ? (this.plane === "xy" && this.axes.yLogScale) ||
+        (this.plane !== "xy" && this.axes.zLogScale)
+      : this.axisScales.y === "log";
+    this.viewport = {
+      xMin: positiveXRange ? 0.1 : initialViewport.xMin,
+      xMax: positiveXRange ? 10 : initialViewport.xMax,
+      yMin: positiveYRange ? 0.1 : initialViewport.yMin,
+      yMax: positiveYRange ? 10 : initialViewport.yMax,
+    };
     if (this.is3dMode) this.plot3d?.resetView();
     this.draw();
     this.requestSamples();
+  }
+
+  setViewportBounds(bounds: Viewport): void {
+    if (
+      ![bounds.xMin, bounds.xMax, bounds.yMin, bounds.yMax].every(Number.isFinite) ||
+      bounds.xMin >= bounds.xMax ||
+      bounds.yMin >= bounds.yMax ||
+      (this.axisScales.x === "log" && bounds.xMin <= 0) ||
+      (this.axisScales.y === "log" && bounds.yMin <= 0)
+    ) {
+      throw new Error("Viewport bounds must be finite and increasing for the selected axis scales.");
+    }
+    this.viewport = { ...bounds };
+    this.draw();
+    this.requestSamples();
+  }
+
+  exportFigure(
+    layout = this.figureLayout,
+  ): { figure: FigureDocument; svg: string } {
+    if (this.is3dMode) {
+      throw new Error("SVG and PDF export are currently available only in 2D mode.");
+    }
+
+    const primitives: FigurePrimitive[] = [];
+    const styleFor = (
+      expression: Expression,
+      overrides: Partial<{
+        color: string;
+        width: number;
+        dash: "SOLID" | "DASHED" | "DOTTED";
+        opacity: number;
+      }> = {},
+    ) => ({
+      color: overrides.color ?? expression.color,
+      width: overrides.width ?? expression.lineWidth ?? 2.5,
+      dash: overrides.dash ?? expression.lineStyle ?? "SOLID",
+      opacity: overrides.opacity ?? expression.lineOpacity ?? 1,
+    });
+    const centerLabel = (
+      points: FigurePoint[],
+      text: string,
+      id: string,
+      color: string,
+      expression: Expression,
+    ) => {
+      let labelPoint: { x: number; y: number } | undefined;
+      let nearestCenter = Number.POSITIVE_INFINITY;
+      for (const point of points) {
+        if (!point) continue;
+        const position = worldToScreen(
+          point.x,
+          point.y,
+          this.viewport,
+          this.width,
+          this.height,
+          this.axisScales,
+        );
+        if (
+          position.x < 40 ||
+          position.x > this.width - 40 ||
+          position.y < 20 ||
+          position.y > this.height - 20
+        ) continue;
+        const distance =
+          Math.abs(position.x - this.width / 2) + Math.abs(position.y - this.height / 2);
+        if (distance < nearestCenter) {
+          nearestCenter = distance;
+          labelPoint = point;
+        }
+      }
+      if (labelPoint) {
+        primitives.push({
+          kind: "text",
+          id: `${id}-label`,
+          point: labelPoint,
+          text,
+          color,
+          offset: expression.labelOffset,
+          arrow: expression.labelArrow,
+        });
+      }
+    };
+
+    for (const expression of this.expressions) {
+      if (!expression.visible || expression.variableName || expression.text !== undefined) continue;
+      const style = styleFor(expression);
+      if (expression.tableSeries) {
+        expression.tableSeries.forEach((series, seriesIndex) => {
+          if (!series.visible) return;
+          const color = series.color ?? expression.color;
+          if (series.statisticalType) {
+            primitives.push(...scientificPlotPrimitives(
+              { ...series, color },
+              this.viewport.xMax - this.viewport.xMin,
+              this.axisScales.y === "log" ? this.viewport.yMin : 0,
+            ));
+            return;
+          }
+          const colorScale = tableColorScale(series);
+          const plotType = series.plotType ?? "LINE";
+          if (series.xErrors || series.yErrors) {
+            for (const [pointIndex, point] of series.points.entries()) {
+              const xError = series.xErrors?.[pointIndex] ?? 0;
+              const yError = series.yErrors?.[pointIndex] ?? 0;
+              if (xError === 0 && yError === 0) continue;
+              primitives.push({
+                kind: "errorbar",
+                id: `${expression.id}-table-${seriesIndex}-error-${pointIndex}`,
+                point,
+                xError,
+                yError,
+                style: styleFor(expression, {
+                  color,
+                  width: series.lineWidth ?? 1.5,
+                  opacity: series.lineOpacity ?? 1,
+                }),
+                capSize: 4,
+              });
+            }
+          }
+          if (plotType === "STEM") {
+            const baseline = this.axisScales.y === "log" ? this.viewport.yMin : 0;
+            series.points.forEach((point, pointIndex) => {
+              if (point.y === baseline) return;
+              primitives.push({
+                kind: "line",
+                id: `${expression.id}-table-${seriesIndex}-stem-${pointIndex}`,
+                points: [{ x: point.x, y: baseline }, point],
+                style: styleFor(expression, {
+                  color,
+                  width: series.lineWidth ?? 2.5,
+                  dash: series.lineStyle ?? "SOLID",
+                  opacity: series.lineOpacity ?? 1,
+                }),
+              });
+            });
+          } else if (series.showLines && series.points.length > 1) {
+            primitives.push({
+              kind: "line",
+              id: `${expression.id}-table-${seriesIndex}`,
+              points: (plotType === "STEP"
+                ? expandStepPoints(series.points, series.stepWhere)
+                : series.points).map(({ x, y }) => ({ x, y })),
+              style: styleFor(expression, {
+                color,
+                width: series.lineWidth ?? 2.5,
+                dash: series.lineStyle ?? "SOLID",
+                opacity: series.lineOpacity ?? 1,
+              }),
+            });
+          }
+          if (series.showPoints) {
+            for (const [pointIndex, point] of series.points.entries()) {
+              primitives.push({
+                kind: "marker",
+                id: `${expression.id}-table-${seriesIndex}-point-${pointIndex}`,
+                point,
+                style: styleFor(expression, {
+                  color: colorForTablePoint(point, colorScale) ?? color,
+                  opacity: series.pointOpacity ?? expression.pointOpacity ?? 1,
+                }),
+                shape: series.pointStyle ?? expression.pointStyle ?? "POINT",
+                size: series.pointSize ?? expression.pointSize ?? 9,
+              });
+            }
+          }
+        });
+        continue;
+      }
+      if (expression.point) {
+        primitives.push({
+          kind: "marker",
+          id: expression.id,
+          point: expression.point,
+          style: styleFor(expression, { opacity: expression.pointOpacity ?? 1 }),
+          shape: expression.pointStyle ?? "POINT",
+          size: expression.pointSize ?? 9,
+          label: expression.showLabel
+            ? {
+                text: expression.label ?? expression.id,
+                orientation: expression.labelOrientation,
+                offset: expression.labelOffset,
+                arrow: expression.labelArrow,
+              }
+            : undefined,
+        });
+        continue;
+      }
+      if (expression.vector) {
+        if (expression.transformedVector) {
+          primitives.push({
+            kind: "vector",
+            id: `${expression.id}-source`,
+            point: expression.vector,
+            style,
+            subdued: true,
+          });
+        }
+        primitives.push({
+          kind: "vector",
+          id: expression.id,
+          point: expression.transformedVector ?? expression.vector,
+          style,
+          label: expression.showLabel ? expression.label ?? expression.id : undefined,
+        });
+        continue;
+      }
+      const region = this.regionSamples.get(expression.id);
+      if (region) {
+        const count = Math.min(
+          region.xValues.length,
+          region.lowerValues.length,
+          region.upperValues.length,
+        );
+        const lower: FigurePoint[] = [];
+        const upper: FigurePoint[] = [];
+        for (let index = 0; index < count; index += 1) {
+          const x = region.xValues[index];
+          const low = region.lowerValues[index];
+          const high = region.upperValues[index];
+          if (
+            !Number.isFinite(x) ||
+            !Number.isFinite(low) ||
+            !Number.isFinite(high) ||
+            low > high
+          ) {
+            lower.push(null);
+            upper.push(null);
+          } else {
+            lower.push({ x, y: low });
+            upper.push({ x, y: high });
+          }
+        }
+        primitives.push({
+          kind: "region",
+          id: expression.id,
+          lower,
+          upper,
+          style,
+          fillOpacity: expression.fill === false ? 0 : expression.fillOpacity ?? 0.22,
+          lowerBoundary: region.lowerBoundary,
+          upperBoundary: region.upperBoundary,
+          lowerInclusive: region.lowerInclusive,
+          upperInclusive: region.upperInclusive,
+        });
+        if (expression.showLabel && expression.label) {
+          const boundary = region.lowerBoundary ? lower : upper;
+          centerLabel(boundary, expression.label, expression.id, expression.color, expression);
+        }
+        continue;
+      }
+      const path = this.pathSamples.get(expression.id);
+      if (path) {
+        const points: FigurePoint[] = [];
+        for (let index = 0; index + 1 < path.length; index += 2) {
+          const x = path[index];
+          const y = path[index + 1];
+          points.push(Number.isFinite(x) && Number.isFinite(y) ? { x, y } : null);
+        }
+        if (this.pathKinds.get(expression.id) === "sequence") {
+          points.forEach((point, index) => {
+            if (!point) return;
+            primitives.push({
+              kind: "marker",
+              id: `${expression.id}-sequence-${index}`,
+              point,
+              style: { ...style, opacity: expression.pointOpacity ?? 1 },
+              shape: expression.pointStyle ?? "POINT",
+              size: expression.pointSize ?? 9,
+            });
+          });
+        } else {
+          primitives.push({ kind: "line", id: expression.id, points, style });
+        }
+        if (expression.showLabel && expression.label) {
+          centerLabel(points, expression.label, expression.id, expression.color, expression);
+        }
+        continue;
+      }
+      const values = this.samples.get(expression.id);
+      if (!values || values.length === 0) continue;
+      const rangeMin =
+        expression.independentVariable === "y" ? this.viewport.yMin : this.viewport.xMin;
+      const rangeMax =
+        expression.independentVariable === "y" ? this.viewport.yMax : this.viewport.xMax;
+      const step = values.length > 1 ? (rangeMax - rangeMin) / (values.length - 1) : 0;
+      const points: FigurePoint[] = Array.from(values, (value, index) => {
+        if (!Number.isFinite(value)) return null;
+        const progress = index / Math.max(1, values.length - 1);
+        const independent = this.axisScales[expression.independentVariable === "y" ? "y" : "x"] === "log"
+          ? 10 ** (
+              Math.log10(rangeMin) +
+              (Math.log10(rangeMax) - Math.log10(rangeMin)) * progress
+            )
+          : rangeMin + index * step;
+        return expression.independentVariable === "y"
+          ? { x: value, y: independent }
+          : { x: independent, y: value };
+      });
+      primitives.push({ kind: "line", id: expression.id, points, style });
+      if (expression.showLabel && expression.label) {
+        centerLabel(points, expression.label, expression.id, expression.color, expression);
+      }
+    }
+
+    const figure: FigureDocument = {
+      schemaVersion: 1,
+      theme: this.getFigureTheme(),
+      showGrid: this.showGrid,
+      showAxes: this.showAxes,
+      showFrame: this.showFrame,
+      tickDirection: this.tickDirection,
+      showLegend: this.showLegend,
+      legend: figureLegendItems(this.expressions),
+      colorbar: figureColorbar(this.expressions),
+      size: { ...this.figureSize },
+      layout: { ...layout },
+      panels: Array.from({ length: layout.rows * layout.columns }, (_, panelIndex) => {
+        const panelExpressions = this.expressions.filter(
+          (expression) => (expression.panelIndex ?? 0) === panelIndex,
+        );
+        const panelPrimitives = primitives.filter((primitive) =>
+          panelExpressions.some((expression) =>
+            primitive.id === expression.id ||
+            primitive.id.startsWith(`${expression.id}-`),
+          ),
+        );
+        return {
+          id: `panel-${panelIndex + 1}`,
+          xAxis: {
+          min: this.viewport.xMin,
+          max: this.viewport.xMax,
+          scale: this.axisScales.x,
+          shareGroup: "shared-x",
+          label: this.settings.xAxisLabel,
+          },
+          yAxis: {
+          min: this.viewport.yMin,
+          max: this.viewport.yMax,
+          scale: this.axisScales.y,
+          shareGroup: "shared-y",
+          label: this.settings.yAxisLabel,
+          },
+          primitives: panelPrimitives,
+        };
+      }),
+    };
+    return { figure, svg: renderFigureSvg(figure) };
   }
 
   zoom(factor: number): void {
@@ -385,6 +1139,7 @@ export class Plot {
     this.resizeObserver.disconnect();
     this.worker.terminate();
     if (this.pendingTimer !== undefined) window.clearTimeout(this.pendingTimer);
+    this.settleRenderWaiters(new Error("The graph renderer was closed."));
     this.canvas.removeEventListener("pointerdown", this.onPointerDown);
     this.canvas.removeEventListener("pointermove", this.onPointerMove);
     this.canvas.removeEventListener("pointerup", this.onPointerUp);
@@ -428,19 +1183,22 @@ export class Plot {
         useDocumentBounds: false,
         sampleCount: Math.min(4096, Math.max(512, Math.ceil(this.width * 1.5))),
         is3d: this.is3dMode,
-        xLogScale: this.is3dMode && this.axes.xLogScale,
-        yLogScale: this.is3dMode && this.axes.yLogScale,
+        xLogScale: this.is3dMode ? this.axes.xLogScale : this.axisScales.x === "log",
+        yLogScale: this.is3dMode ? this.axes.yLogScale : this.axisScales.y === "log",
         zLogScale: this.is3dMode && this.axes.zLogScale,
         plane: this.plane,
       });
       return;
     }
-    const expressions = this.expressions.filter((expression) => !expression.point);
+    const expressions = this.expressions.filter(
+      (expression) => !expression.point && !expression.tableSeries,
+    );
     if (expressions.length === 0 || this.width < 2) {
       this.samples.clear();
       this.onDiagnostics(new Map());
       this.onExpressionVariables([]);
       this.draw();
+      this.settleRenderWaiters();
       return;
     }
     this.revision += 1;
@@ -463,6 +1221,8 @@ export class Plot {
 
   private draw(): void {
     if (this.is3dMode) {
+      this.canvas.hidden = true;
+      this.figureView.hidden = true;
       if (!this.plot3d) return;
       const graphSamples = new Map<string, Plot3DSample>();
       for (const [id, samples] of this.samples) graphSamples.set(id, { samples });
@@ -480,8 +1240,30 @@ export class Plot {
         this.axes,
         this.dslBounds,
       );
+      if (this.pendingCameraState) {
+        this.plot3d.setCameraState(this.pendingCameraState);
+        this.pendingCameraState = undefined;
+      }
       return;
     }
+    const usesFigureView =
+      this.figureLayout.rows * this.figureLayout.columns > 1 ||
+      this.axisScales.x !== "linear" ||
+      this.axisScales.y !== "linear";
+    if (usesFigureView) {
+      this.canvas.hidden = true;
+      this.figureView.hidden = false;
+      const { svg } = this.exportFigure();
+      const parsed = new DOMParser().parseFromString(svg, "image/svg+xml");
+      if (parsed.querySelector("parsererror")) {
+        this.onFatalError("The scientific figure could not be rendered.");
+        return;
+      }
+      this.figureView.replaceChildren(document.importNode(parsed.documentElement, true));
+      return;
+    }
+    this.canvas.hidden = false;
+    this.figureView.hidden = true;
     const { context, width, height } = this;
     context.clearRect(0, 0, width, height);
     this.drawGrid();
@@ -562,6 +1344,8 @@ export class Plot {
       }
     }
     context.restore();
+    if (this.showLegend) this.drawLegend();
+    this.drawColorbar();
   }
 
   private drawRegion(region: RegionSample, expression: Expression): void {
@@ -666,78 +1450,197 @@ export class Plot {
       expression.labelOrientation ?? "DEFAULT",
       expression.labelScale ?? 1,
       expression.color,
+      0,
+      { arrow: expression.labelArrow, offset: expression.labelOffset },
     );
   }
 
   private drawGrid(): void {
     const { context, width, height, viewport, settings } = this;
-    context.fillStyle = "#fbfcf9";
+    const theme = getFigureThemeColors(this.getFigureTheme());
+    context.fillStyle = theme.background;
     context.fillRect(0, 0, width, height);
 
     const xStep = tickStep((viewport.xMax - viewport.xMin) / Math.max(3, width / 86));
     const yStep = tickStep((viewport.yMax - viewport.yMin) / Math.max(3, height / 62));
     context.lineWidth = 1;
-    context.strokeStyle = "#e8edeb";
-    context.fillStyle = "#71827f";
+    context.strokeStyle = theme.grid;
+    context.fillStyle = theme.text;
     context.font = "11px ui-sans-serif, system-ui, sans-serif";
 
-    context.beginPath();
-    for (let x = Math.ceil(viewport.xMin / xStep) * xStep; x <= viewport.xMax; x += xStep) {
-      const point = worldToScreen(x, 0, viewport, width, height);
-      context.moveTo(point.x, 0);
-      context.lineTo(point.x, height);
+    if (this.showGrid) {
+      context.beginPath();
+      for (let x = Math.ceil(viewport.xMin / xStep) * xStep; x <= viewport.xMax; x += xStep) {
+        const point = worldToScreen(x, 0, viewport, width, height);
+        context.moveTo(point.x, 0);
+        context.lineTo(point.x, height);
+      }
+      for (let y = Math.ceil(viewport.yMin / yStep) * yStep; y <= viewport.yMax; y += yStep) {
+        const point = worldToScreen(0, y, viewport, width, height);
+        context.moveTo(0, point.y);
+        context.lineTo(width, point.y);
+      }
+      context.stroke();
     }
-    for (let y = Math.ceil(viewport.yMin / yStep) * yStep; y <= viewport.yMax; y += yStep) {
-      const point = worldToScreen(0, y, viewport, width, height);
-      context.moveTo(0, point.y);
-      context.lineTo(width, point.y);
-    }
-    context.stroke();
 
-    context.strokeStyle = "#82938f";
+    context.strokeStyle = theme.axis;
     context.lineWidth = 1.3;
     context.beginPath();
     let axisY: number | undefined;
     let axisX: number | undefined;
-    if (viewport.yMin <= 0 && viewport.yMax >= 0) {
+    if (this.showAxes && viewport.yMin <= 0 && viewport.yMax >= 0) {
       axisY = worldToScreen(0, 0, viewport, width, height).y;
       context.moveTo(0, axisY);
       context.lineTo(width, axisY);
     }
-    if (viewport.xMin <= 0 && viewport.xMax >= 0) {
+    if (this.showAxes && viewport.xMin <= 0 && viewport.xMax >= 0) {
       axisX = worldToScreen(0, 0, viewport, width, height).x;
       context.moveTo(axisX, 0);
       context.lineTo(axisX, height);
     }
     context.stroke();
-    this.drawAxisArrows(axisX, axisY);
+    if (this.showAxes) this.drawAxisArrows(axisX, axisY);
+
+    if (this.showFrame) {
+      context.strokeStyle = theme.axis;
+      context.lineWidth = 1;
+      context.strokeRect(0.5, 0.5, width - 1, height - 1);
+    }
+    if (this.tickDirection !== "none") {
+      const tickSize = 4;
+      const horizontalAxisY = axisY ?? height;
+      const verticalAxisX = axisX ?? 0;
+      context.strokeStyle = theme.axis;
+      context.lineWidth = 1;
+      context.beginPath();
+      for (let x = Math.ceil(viewport.xMin / xStep) * xStep; x <= viewport.xMax; x += xStep) {
+        if (x === 0) continue;
+        const px = worldToScreen(x, 0, viewport, width, height).x;
+        const edgeY = this.tickDirection === "inside"
+          ? horizontalAxisY - tickSize
+          : horizontalAxisY + tickSize;
+        context.moveTo(px, horizontalAxisY);
+        context.lineTo(px, edgeY);
+      }
+      for (let y = Math.ceil(viewport.yMin / yStep) * yStep; y <= viewport.yMax; y += yStep) {
+        if (y === 0) continue;
+        const py = worldToScreen(0, y, viewport, width, height).y;
+        const edgeX = this.tickDirection === "inside"
+          ? verticalAxisX + tickSize
+          : verticalAxisX - tickSize;
+        context.moveTo(verticalAxisX, py);
+        context.lineTo(edgeX, py);
+      }
+      context.stroke();
+    }
 
     context.textAlign = "left";
     context.textBaseline = "top";
-    if (viewport.yMin <= 0 && viewport.yMax >= 0) {
-      const axisY = worldToScreen(0, 0, viewport, width, height).y;
-      for (let x = Math.ceil(viewport.xMin / xStep) * xStep; x <= viewport.xMax; x += xStep) {
-        if (Math.abs(x) < xStep / 2) continue;
-        const px = worldToScreen(x, 0, viewport, width, height).x;
-        context.fillText(formatTick(x), px + 4, Math.min(height - 16, Math.max(4, axisY + 5)));
-      }
+    const xLabelY = axisY === undefined
+      ? height - 16
+      : Math.min(height - 16, Math.max(4, axisY + 5));
+    for (let x = Math.ceil(viewport.xMin / xStep) * xStep; x <= viewport.xMax; x += xStep) {
+      if (Math.abs(x) < xStep / 2) continue;
+      const px = worldToScreen(x, 0, viewport, width, height).x;
+      context.fillText(formatTick(x), px + 4, xLabelY);
     }
-    if (viewport.xMin <= 0 && viewport.xMax >= 0) {
-      const axisX = worldToScreen(0, 0, viewport, width, height).x;
-      context.textAlign = "right";
-      for (let y = Math.ceil(viewport.yMin / yStep) * yStep; y <= viewport.yMax; y += yStep) {
-        if (Math.abs(y) < yStep / 2) continue;
-        const py = worldToScreen(0, y, viewport, width, height).y;
-        context.fillText(formatTick(y), Math.max(24, axisX - 6), Math.min(height - 16, Math.max(4, py - 7)));
-      }
+    context.textAlign = "right";
+    const yLabelX = axisX === undefined ? 24 : Math.max(24, axisX - 6);
+    for (let y = Math.ceil(viewport.yMin / yStep) * yStep; y <= viewport.yMax; y += yStep) {
+      if (Math.abs(y) < yStep / 2) continue;
+      const py = worldToScreen(0, y, viewport, width, height).y;
+      context.fillText(formatTick(y), yLabelX, Math.min(height - 16, Math.max(4, py - 7)));
     }
     this.drawAxisLabels(axisX, axisY);
+  }
+
+  private drawLegend(): void {
+    const items = figureLegendItems(this.expressions);
+    if (items.length === 0) return;
+    const { context, width } = this;
+    context.save();
+    context.font = "12px ui-sans-serif, system-ui, sans-serif";
+    const boxWidth = Math.min(
+      220,
+      Math.max(108, ...items.map((item) => context.measureText(item.label).width + 54)),
+    );
+    const boxHeight = items.length * 19 + 10;
+    const x = width - boxWidth - 12;
+    const y = 12;
+    const theme = getFigureThemeColors(this.getFigureTheme());
+    context.fillStyle = theme.background;
+    context.globalAlpha = 0.94;
+    context.fillRect(x, y, boxWidth, boxHeight);
+    context.globalAlpha = 1;
+    context.strokeStyle = theme.axis;
+    context.lineWidth = 0.7;
+    context.strokeRect(x, y, boxWidth, boxHeight);
+    context.textBaseline = "middle";
+    context.textAlign = "left";
+    items.forEach((item, index) => {
+      const centerY = y + 15 + index * 19;
+      context.strokeStyle = item.color;
+      context.lineWidth = item.width;
+      context.setLineDash(
+        item.dash === "DASHED"
+          ? [item.width * 6, item.width * 4]
+          : item.dash === "DOTTED"
+            ? [item.width, item.width * 2]
+            : [],
+      );
+      context.beginPath();
+      context.moveTo(x + 8, centerY);
+      context.lineTo(x + 30, centerY);
+      context.stroke();
+      context.setLineDash([]);
+      if (item.marker) {
+        context.fillStyle = item.color;
+        context.beginPath();
+        context.arc(x + 19, centerY, 3, 0, Math.PI * 2);
+        context.fill();
+      }
+      context.fillStyle = theme.text;
+      context.fillText(item.label, x + 36, centerY);
+    });
+    context.restore();
+  }
+
+  private drawColorbar(): void {
+    const colorbar = figureColorbar(this.expressions);
+    if (!colorbar) return;
+    const { context, width, height } = this;
+    const barHeight = Math.min(120, Math.max(48, height * 0.25));
+    const x = width - 34;
+    const y = Math.max(8, height - barHeight - 28);
+    const theme = getFigureThemeColors(this.getFigureTheme());
+    const gradient = context.createLinearGradient(0, y + barHeight, 0, y);
+    colorMapGradient(colorbar.colorMap).forEach((color, index, colors) => {
+      gradient.addColorStop(index / (colors.length - 1), color);
+    });
+    context.save();
+    context.font = "10px ui-sans-serif, system-ui, sans-serif";
+    context.textAlign = "right";
+    context.textBaseline = "middle";
+    context.fillStyle = theme.background;
+    context.globalAlpha = 0.94;
+    context.fillRect(x - 34, y - 18, 68, barHeight + 36);
+    context.globalAlpha = 1;
+    context.fillStyle = gradient;
+    context.fillRect(x, y, 12, barHeight);
+    context.strokeStyle = theme.axis;
+    context.lineWidth = 0.7;
+    context.strokeRect(x, y, 12, barHeight);
+    context.fillStyle = theme.text;
+    context.fillText(colorbar.label, x - 5, y - 8);
+    context.fillText(formatTick(colorbar.max), x - 5, y + 3);
+    context.fillText(formatTick(colorbar.min), x - 5, y + barHeight - 2);
+    context.restore();
   }
 
   private drawAxisArrows(axisX: number | undefined, axisY: number | undefined): void {
     const { context, width, height, settings } = this;
     context.save();
-    context.fillStyle = "#82938f";
+    context.fillStyle = getFigureThemeColors(this.getFigureTheme()).axis;
 
     if (axisY !== undefined) {
       const mode = settings.xAxisArrowMode ?? "NONE";
@@ -833,6 +1736,8 @@ export class Plot {
         expression.labelOrientation ?? "DEFAULT",
         expression.labelScale ?? 1,
         expression.color,
+        0,
+        { arrow: expression.labelArrow, offset: expression.labelOffset },
       );
     }
   }
@@ -859,7 +1764,7 @@ export class Plot {
   private drawAxisLabels(axisX: number | undefined, axisY: number | undefined): void {
     const { context, width, height } = this;
     context.save();
-    context.fillStyle = "#71827f";
+    context.fillStyle = getFigureThemeColors(this.getFigureTheme()).text;
     context.font = "11px ui-sans-serif, system-ui, sans-serif";
 
     if (this.settings.xAxisLabel) {
@@ -881,10 +1786,139 @@ export class Plot {
     context.restore();
   }
 
+  private getFigureTheme(): FigureTheme {
+    switch (this.settings.theme) {
+      case "NIGHT": return "night";
+      case "MONOCHROME": return "monochrome";
+      case "PAPER": return "paper";
+      default: return this.figureTheme;
+    }
+  }
+
   private drawTableSeries(expression: Expression, series: NativeTableSeries): void {
     if (!series.visible) return;
     const color = series.color ?? expression.color ?? "#14748a";
-    if (series.showLines && series.points.length > 1) {
+    if (series.statisticalType) {
+      this.drawStatisticalPrimitives(
+        expression,
+        scientificPlotPrimitives(
+          { ...series, color },
+          this.viewport.xMax - this.viewport.xMin,
+          this.axisScales.y === "log" ? this.viewport.yMin : 0,
+        ),
+      );
+      return;
+    }
+    if (series.xErrors || series.yErrors) {
+      const { context, width, height, viewport } = this;
+      context.save();
+      context.beginPath();
+      context.strokeStyle = color;
+      context.lineWidth = series.lineWidth ?? 1.5;
+      context.globalAlpha = series.lineOpacity ?? 1;
+      context.lineCap = "butt";
+      const capSize = 4;
+      for (const [index, point] of series.points.entries()) {
+        const xError = series.xErrors?.[index] ?? 0;
+        const yError = series.yErrors?.[index] ?? 0;
+        const center = worldToScreen(
+          point.x,
+          point.y,
+          viewport,
+          width,
+          height,
+          this.axisScales,
+        );
+        if (!Number.isFinite(center.x) || !Number.isFinite(center.y)) continue;
+        if (yError > 0) {
+          const lower = worldToScreen(
+            point.x,
+            point.y - yError,
+            viewport,
+            width,
+            height,
+            this.axisScales,
+          );
+          const upper = worldToScreen(
+            point.x,
+            point.y + yError,
+            viewport,
+            width,
+            height,
+            this.axisScales,
+          );
+          if ([lower.x, lower.y, upper.x, upper.y].every(Number.isFinite)) {
+            context.moveTo(center.x, lower.y);
+            context.lineTo(center.x, upper.y);
+            context.moveTo(center.x - capSize, lower.y);
+            context.lineTo(center.x + capSize, lower.y);
+            context.moveTo(center.x - capSize, upper.y);
+            context.lineTo(center.x + capSize, upper.y);
+          }
+        }
+        if (xError > 0) {
+          const lower = worldToScreen(
+            point.x - xError,
+            point.y,
+            viewport,
+            width,
+            height,
+            this.axisScales,
+          );
+          const upper = worldToScreen(
+            point.x + xError,
+            point.y,
+            viewport,
+            width,
+            height,
+            this.axisScales,
+          );
+          if ([lower.x, lower.y, upper.x, upper.y].every(Number.isFinite)) {
+            context.moveTo(lower.x, center.y);
+            context.lineTo(upper.x, center.y);
+            context.moveTo(lower.x, center.y - capSize);
+            context.lineTo(lower.x, center.y + capSize);
+            context.moveTo(upper.x, center.y - capSize);
+            context.lineTo(upper.x, center.y + capSize);
+          }
+        }
+      }
+      context.stroke();
+      context.restore();
+    }
+    const plotType = series.plotType ?? "LINE";
+    if (plotType === "STEM") {
+      const { context, width, height, viewport } = this;
+      const baseline = this.axisScales.y === "log" ? viewport.yMin : 0;
+      context.save();
+      context.beginPath();
+      context.strokeStyle = color;
+      context.lineWidth = series.lineWidth ?? 2.5;
+      context.globalAlpha = series.lineOpacity ?? 1;
+      for (const point of series.points) {
+        const start = worldToScreen(
+          point.x,
+          baseline,
+          viewport,
+          width,
+          height,
+          this.axisScales,
+        );
+        const end = worldToScreen(
+          point.x,
+          point.y,
+          viewport,
+          width,
+          height,
+          this.axisScales,
+        );
+        if (![start.x, start.y, end.x, end.y].every(Number.isFinite)) continue;
+        context.moveTo(start.x, start.y);
+        context.lineTo(end.x, end.y);
+      }
+      context.stroke();
+      context.restore();
+    } else if (series.showLines && series.points.length > 1) {
       const { context, width, height, viewport } = this;
       const lineWidth = series.lineWidth ?? 2.5;
       context.save();
@@ -902,7 +1936,10 @@ export class Plot {
             : [],
       );
       let penDown = false;
-      for (const point of series.points) {
+      const linePoints = plotType === "STEP"
+        ? expandStepPoints(series.points, series.stepWhere)
+        : series.points;
+      for (const point of linePoints) {
         const position = worldToScreen(point.x, point.y, viewport, width, height);
         if (!Number.isFinite(position.x) || !Number.isFinite(position.y)) {
           penDown = false;
@@ -916,15 +1953,17 @@ export class Plot {
       context.restore();
     }
     if (series.showPoints) {
-      const pointExpression: Expression = {
-        ...expression,
-        color,
-        visible: true,
-        pointStyle: series.pointStyle ?? expression.pointStyle,
-        pointSize: series.pointSize ?? expression.pointSize,
-        pointOpacity: series.pointOpacity ?? expression.pointOpacity,
-      };
-      for (const point of series.points) this.drawPoint(pointExpression, point);
+      const colorScale = tableColorScale(series);
+      for (const point of series.points) {
+        this.drawPoint({
+          ...expression,
+          color: colorForTablePoint(point, colorScale) ?? color,
+          visible: true,
+          pointStyle: series.pointStyle ?? expression.pointStyle,
+          pointSize: series.pointSize ?? expression.pointSize,
+          pointOpacity: series.pointOpacity ?? expression.pointOpacity,
+        }, point);
+      }
     }
   }
 
@@ -1082,7 +2121,107 @@ export class Plot {
       expression.labelOrientation ?? "DEFAULT",
       expression.labelScale ?? 1,
       expression.color,
+      0,
+      { arrow: expression.labelArrow, offset: expression.labelOffset },
     );
+  }
+
+  private drawStatisticalPrimitives(
+    expression: Expression,
+    primitives: FigurePrimitive[],
+  ): void {
+    const { context, width, height, viewport } = this;
+    for (const primitive of primitives) {
+      if (primitive.kind === "polygon") {
+        const points = primitive.points.map((point) =>
+          worldToScreen(point.x, point.y, viewport, width, height, this.axisScales),
+        );
+        if (points.some((point) => !Number.isFinite(point.x) || !Number.isFinite(point.y))) {
+          continue;
+        }
+        context.save();
+        context.beginPath();
+        context.moveTo(points[0].x, points[0].y);
+        for (const point of points.slice(1)) context.lineTo(point.x, point.y);
+        context.closePath();
+        context.fillStyle = primitive.style.color;
+        context.globalAlpha = primitive.fillOpacity * (primitive.style.opacity ?? 1);
+        context.fill();
+        context.globalAlpha = primitive.style.opacity ?? 1;
+        context.strokeStyle = primitive.style.color;
+        context.lineWidth = primitive.style.width;
+        context.stroke();
+        context.restore();
+      } else if (primitive.kind === "line") {
+        context.save();
+        context.beginPath();
+        context.strokeStyle = primitive.style.color;
+        context.lineWidth = primitive.style.width;
+        context.globalAlpha = primitive.style.opacity ?? 1;
+        context.setLineDash(
+          primitive.style.dash === "DASHED"
+            ? [primitive.style.width * 6, primitive.style.width * 4]
+            : primitive.style.dash === "DOTTED"
+              ? [primitive.style.width, primitive.style.width * 2]
+              : [],
+        );
+        context.lineCap = primitive.style.dash === "DOTTED" ? "round" : "butt";
+        context.beginPath();
+        let started = false;
+        for (const point of primitive.points) {
+          if (!point) {
+            started = false;
+            continue;
+          }
+          const position = worldToScreen(
+            point.x,
+            point.y,
+            viewport,
+            width,
+            height,
+            this.axisScales,
+          );
+          if (!Number.isFinite(position.x) || !Number.isFinite(position.y)) {
+            started = false;
+            continue;
+          }
+          if (started) context.lineTo(position.x, position.y);
+          else context.moveTo(position.x, position.y);
+          started = true;
+        }
+        context.stroke();
+        context.restore();
+      } else if (primitive.kind === "marker") {
+        const position = worldToScreen(
+          primitive.point.x,
+          primitive.point.y,
+          viewport,
+          width,
+          height,
+          this.axisScales,
+        );
+        if (!Number.isFinite(position.x) || !Number.isFinite(position.y)) continue;
+        context.save();
+        context.beginPath();
+        context.arc(position.x, position.y, primitive.size / 2, 0, Math.PI * 2);
+        context.strokeStyle = primitive.style.color;
+        context.lineWidth = primitive.style.width;
+        context.globalAlpha = primitive.style.opacity ?? 1;
+        context.stroke();
+        context.restore();
+      }
+    }
+    if (expression.showLabel && expression.label) {
+      this.drawLabel(
+        expression.label,
+        width / 2,
+        height / 2,
+        expression.labelOrientation ?? "DEFAULT",
+        expression.labelScale ?? 1,
+        expression.color,
+        0,
+      );
+    }
   }
 
   private drawPoint(expression: Expression, point: { x: number; y: number }): void {
@@ -1143,6 +2282,7 @@ export class Plot {
         expression.labelScale ?? 1,
         expression.color,
         radius,
+        { arrow: expression.labelArrow, offset: expression.labelOffset },
       );
     }
   }
@@ -1188,6 +2328,8 @@ export class Plot {
       expression.labelOrientation ?? "DEFAULT",
       expression.labelScale ?? 1,
       expression.color,
+      0,
+      { arrow: expression.labelArrow, offset: expression.labelOffset },
     );
   }
 
@@ -1199,39 +2341,49 @@ export class Plot {
     scale: number,
     color: string,
     offset = 0,
+    annotation: { arrow?: boolean; offset?: { x: number; y: number } } = {},
   ): void {
     const { context } = this;
     const gap = offset + 5;
     context.save();
     context.fillStyle = color;
     context.font = `${12 * scale}px ui-sans-serif, system-ui, sans-serif`;
+    let textX = x;
+    let textY = y;
 
     switch (orientation) {
       case "ABOVE":
         context.textAlign = "center";
         context.textBaseline = "bottom";
-        context.fillText(label, x, y - gap);
+        textY = y - gap;
         break;
       case "BELOW":
         context.textAlign = "center";
         context.textBaseline = "top";
-        context.fillText(label, x, y + gap);
+        textY = y + gap;
         break;
       case "LEFT":
         context.textAlign = "right";
         context.textBaseline = "middle";
-        context.fillText(label, x - gap, y);
+        textX = x - gap;
         break;
       case "RIGHT":
         context.textAlign = "left";
         context.textBaseline = "middle";
-        context.fillText(label, x + gap, y);
+        textX = x + gap;
         break;
       default:
         context.textAlign = "left";
         context.textBaseline = "bottom";
-        context.fillText(label, x + gap, y - gap);
+        textX = x + gap;
+        textY = y - gap;
     }
+    textX += annotation.offset?.x ?? 0;
+    textY += annotation.offset?.y ?? 0;
+    if (annotation.arrow) {
+      drawAnnotationArrow(context, { x, y }, { x: textX, y: textY }, color);
+    }
+    context.fillText(label, textX, textY);
     context.restore();
   }
 
@@ -1239,8 +2391,9 @@ export class Plot {
     if (event.button !== 0) return;
     this.pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
     this.drag = { x: event.clientX, y: event.clientY };
-    this.canvas.setPointerCapture(event.pointerId);
-    this.canvas.classList.add("is-dragging");
+    const surface = event.currentTarget as HTMLElement;
+    surface.setPointerCapture(event.pointerId);
+    surface.classList.add("is-dragging");
     if (this.pointers.size >= 2) {
       this.drag = undefined;
       this.pinch = this.currentPinch();
@@ -1261,13 +2414,27 @@ export class Plot {
     const dx = event.clientX - this.drag.x;
     const dy = event.clientY - this.drag.y;
     this.drag = { x: event.clientX, y: event.clientY };
-    const xOffset = (dx / this.width) * (this.viewport.xMax - this.viewport.xMin);
-    const yOffset = (dy / this.height) * (this.viewport.yMax - this.viewport.yMin);
+    const xRange = transformAxis(this.viewport.xMax, this.axisScales.x) -
+      transformAxis(this.viewport.xMin, this.axisScales.x);
+    const yRange = transformAxis(this.viewport.yMax, this.axisScales.y) -
+      transformAxis(this.viewport.yMin, this.axisScales.y);
+    const [xMin, xMax] = shiftRange(
+      this.viewport.xMin,
+      this.viewport.xMax,
+      -(dx / this.width) * xRange,
+      this.axisScales.x,
+    );
+    const [yMin, yMax] = shiftRange(
+      this.viewport.yMin,
+      this.viewport.yMax,
+      (dy / this.height) * yRange,
+      this.axisScales.y,
+    );
     this.viewport = {
-      xMin: this.viewport.xMin - xOffset,
-      xMax: this.viewport.xMax - xOffset,
-      yMin: this.viewport.yMin + yOffset,
-      yMax: this.viewport.yMax + yOffset,
+      xMin,
+      xMax,
+      yMin,
+      yMax,
     };
     this.draw();
     this.queueSampling();
@@ -1281,12 +2448,15 @@ export class Plot {
       | undefined;
     this.drag = remaining;
     if (this.pointers.size >= 2) this.pinch = this.currentPinch();
-    if (this.pointers.size === 0) this.canvas.classList.remove("is-dragging");
+    if (this.pointers.size === 0) {
+      this.canvas.classList.remove("is-dragging");
+      this.figureView.classList.remove("is-dragging");
+    }
   };
 
   private onWheel = (event: WheelEvent): void => {
     event.preventDefault();
-    const rect = this.canvas.getBoundingClientRect();
+    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
     this.zoomAt(event.clientX - rect.left, event.clientY - rect.top, Math.exp(event.deltaY * 0.001));
   };
 
@@ -1322,26 +2492,43 @@ export class Plot {
     if (xShift === 0 && yShift === 0) return;
 
     event.preventDefault();
-    const xOffset = (this.viewport.xMax - this.viewport.xMin) * xShift;
-    const yOffset = (this.viewport.yMax - this.viewport.yMin) * yShift;
+    const [xMin, xMax] = shiftRange(
+      this.viewport.xMin,
+      this.viewport.xMax,
+      (this.viewport.xMax - this.viewport.xMin) * xShift,
+      this.axisScales.x,
+    );
+    const [yMin, yMax] = shiftRange(
+      this.viewport.yMin,
+      this.viewport.yMax,
+      (this.viewport.yMax - this.viewport.yMin) * yShift,
+      this.axisScales.y,
+    );
     this.viewport = {
-      xMin: this.viewport.xMin + xOffset,
-      xMax: this.viewport.xMax + xOffset,
-      yMin: this.viewport.yMin + yOffset,
-      yMax: this.viewport.yMax + yOffset,
+      xMin,
+      xMax,
+      yMin,
+      yMax,
     };
     this.draw();
     this.requestSamples();
   };
 
   private zoomAt(screenX: number, screenY: number, factor: number): void {
-    const anchor = screenToWorld(screenX, screenY, this.viewport, this.width, this.height);
+    const anchor = screenToWorld(
+      screenX,
+      screenY,
+      this.viewport,
+      this.width,
+      this.height,
+      this.axisScales,
+    );
     const boundedFactor = Math.min(20, Math.max(0.05, factor));
     this.viewport = {
-      xMin: zoomBound(anchor.x, this.viewport.xMin, this.viewport.xMax, boundedFactor, false),
-      xMax: zoomBound(anchor.x, this.viewport.xMin, this.viewport.xMax, boundedFactor, true),
-      yMin: zoomBound(anchor.y, this.viewport.yMin, this.viewport.yMax, boundedFactor, false),
-      yMax: zoomBound(anchor.y, this.viewport.yMin, this.viewport.yMax, boundedFactor, true),
+      xMin: zoomBound(anchor.x, this.viewport.xMin, this.viewport.xMax, boundedFactor, false, this.axisScales.x),
+      xMax: zoomBound(anchor.x, this.viewport.xMin, this.viewport.xMax, boundedFactor, true, this.axisScales.x),
+      yMin: zoomBound(anchor.y, this.viewport.yMin, this.viewport.yMax, boundedFactor, false, this.axisScales.y),
+      yMax: zoomBound(anchor.y, this.viewport.yMin, this.viewport.yMax, boundedFactor, true, this.axisScales.y),
     };
     this.draw();
     this.queueSampling();
@@ -1349,7 +2536,7 @@ export class Plot {
 
   private currentPinch(): { distance: number; centerX: number; centerY: number } {
     const [first, second] = Array.from(this.pointers.values());
-    const rect = this.canvas.getBoundingClientRect();
+    const rect = (this.figureView.hidden ? this.canvas : this.figureView).getBoundingClientRect();
     const firstX = first.x - rect.left;
     const firstY = first.y - rect.top;
     const secondX = second.x - rect.left;
@@ -1371,17 +2558,30 @@ export class Plot {
       this.viewport,
       this.width,
       this.height,
+      this.axisScales,
     );
     const factor = Math.min(20, Math.max(0.05, previous.distance / current.distance));
-    const xSpan = boundedSpan(this.viewport.xMax - this.viewport.xMin, factor);
-    const ySpan = boundedSpan(this.viewport.yMax - this.viewport.yMin, factor);
-    const xMin = anchor.x - (current.centerX / this.width) * xSpan;
-    const yMin = anchor.y - ((this.height - current.centerY) / this.height) * ySpan;
+    const xAnchor = transformAxis(anchor.x, this.axisScales.x);
+    const yAnchor = transformAxis(anchor.y, this.axisScales.y);
+    const xSpan = boundedSpan(
+      transformAxis(this.viewport.xMax, this.axisScales.x) -
+        transformAxis(this.viewport.xMin, this.axisScales.x),
+      factor,
+    );
+    const ySpan = boundedSpan(
+      transformAxis(this.viewport.yMax, this.axisScales.y) -
+        transformAxis(this.viewport.yMin, this.axisScales.y),
+      factor,
+    );
+    const xMin = inverseTransformAxis(xAnchor - (current.centerX / this.width) * xSpan, this.axisScales.x);
+    const xMax = inverseTransformAxis(xAnchor + (1 - current.centerX / this.width) * xSpan, this.axisScales.x);
+    const yMin = inverseTransformAxis(yAnchor - ((this.height - current.centerY) / this.height) * ySpan, this.axisScales.y);
+    const yMax = inverseTransformAxis(yAnchor + (current.centerY / this.height) * ySpan, this.axisScales.y);
     this.viewport = {
       xMin,
-      xMax: xMin + xSpan,
+      xMax,
       yMin,
-      yMax: yMin + ySpan,
+      yMax,
     };
     this.draw();
     this.queueSampling();
@@ -1390,6 +2590,39 @@ export class Plot {
   private queueSampling(): void {
     if (this.pendingTimer !== undefined) window.clearTimeout(this.pendingTimer);
     this.pendingTimer = window.setTimeout(() => this.requestSamples(), 55);
+  }
+
+  private waitForNextRender(): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const waiter: {
+        resolve: () => void;
+        reject: (error: Error) => void;
+        timeout: number;
+      } = {
+        resolve: () => {
+          window.clearTimeout(waiter.timeout);
+          this.renderWaiters.delete(waiter);
+          resolve();
+        },
+        reject: (error: Error) => {
+          window.clearTimeout(waiter.timeout);
+          this.renderWaiters.delete(waiter);
+          reject(error);
+        },
+        timeout: 0,
+      };
+      waiter.timeout = window.setTimeout(() => {
+        waiter.reject(new Error("The graph did not finish rendering the animation frame."));
+      }, 15_000);
+      this.renderWaiters.add(waiter);
+    });
+  }
+
+  private settleRenderWaiters(error?: Error): void {
+    for (const waiter of [...this.renderWaiters]) {
+      if (error) waiter.reject(error);
+      else waiter.resolve();
+    }
   }
 }
 
@@ -1404,11 +2637,24 @@ function formatTick(value: number): string {
   return Number.isInteger(value) ? String(value) : Number(value.toPrecision(3)).toString();
 }
 
-function zoomBound(anchor: number, min: number, max: number, factor: number, upper: boolean): number {
-  const currentSpan = max - min;
+function zoomBound(
+  anchor: number,
+  min: number,
+  max: number,
+  factor: number,
+  upper: boolean,
+  scale: "linear" | "log" | "symlog" = "linear",
+): number {
+  const transformedMin = transformAxis(min, scale);
+  const transformedMax = transformAxis(max, scale);
+  const transformedAnchor = transformAxis(anchor, scale);
+  const currentSpan = transformedMax - transformedMin;
   const span = boundedSpan(currentSpan, factor);
-  const anchorRatio = (anchor - min) / currentSpan;
-  return upper ? anchor + (1 - anchorRatio) * span : anchor - anchorRatio * span;
+  const anchorRatio = (transformedAnchor - transformedMin) / currentSpan;
+  const value = upper
+    ? transformedAnchor + (1 - anchorRatio) * span
+    : transformedAnchor - anchorRatio * span;
+  return inverseTransformAxis(value, scale);
 }
 
 function boundedSpan(currentSpan: number, factor: number): number {

@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import type { Viewport } from "./viewport";
+import { expandStepPoints } from "./series";
 
 export type Plot3DExpression = {
   id: string;
@@ -24,6 +25,10 @@ export type Plot3DExpression = {
     showLines: boolean;
     showPoints: boolean;
     color?: string;
+    xErrors?: number[];
+    yErrors?: number[];
+    plotType?: "LINE" | "STEP" | "STEM";
+    stepWhere?: "PRE" | "POST" | "MID";
   }>;
 };
 
@@ -120,6 +125,21 @@ function makeLine(points: THREE.Vector3[], color: string, opacity = 1): THREE.Gr
   }
   addSegment();
   return group.children.length ? group : undefined;
+}
+
+function makeLineSegments(
+  segments: Array<[THREE.Vector3, THREE.Vector3]>,
+  color: string,
+): THREE.LineSegments | undefined {
+  const points = segments
+    .filter(([start, end]) =>
+      [start.x, start.y, start.z, end.x, end.y, end.z].every(Number.isFinite),
+    )
+    .flatMap(([start, end]) => [start, end]);
+  if (points.length === 0) return undefined;
+  const geometry = new THREE.BufferGeometry().setFromPoints(points);
+  const material = new THREE.LineBasicMaterial({ color });
+  return new THREE.LineSegments(geometry, material);
 }
 
 function makeLabel(text: string, color: string): THREE.Sprite {
@@ -262,6 +282,33 @@ export class Plot3D {
       .sub(this.controls.target)
       .multiplyScalar(factor)
       .add(this.controls.target);
+    this.controls.update();
+  }
+
+  getCameraState(): {
+    position: [number, number, number];
+    target: [number, number, number];
+  } {
+    return {
+      position: [this.camera.position.x, this.camera.position.y, this.camera.position.z],
+      target: [this.controls.target.x, this.controls.target.y, this.controls.target.z],
+    };
+  }
+
+  setCameraState(state: {
+    position: [number, number, number];
+    target: [number, number, number];
+  }): void {
+    const components = [...state.position, ...state.target];
+    if (
+      !components.every((component) => Number.isFinite(component) && Math.abs(component) <= 2_000) ||
+      state.position.every((component, index) => component === state.target[index])
+    ) {
+      throw new Error("The 3D camera position and target must be finite and distinct.");
+    }
+    this.camera.position.set(...state.position);
+    this.controls.target.set(...state.target);
+    this.cameraInitialized = true;
     this.controls.update();
   }
 
@@ -549,11 +596,75 @@ export class Plot3D {
       for (const series of expression.tableSeries ?? []) {
         if (!series.visible) continue;
         const color = series.color ?? expression.color;
+        const plotType = series.plotType ?? "LINE";
+        if (series.xErrors || series.yErrors) {
+          const errors: Array<[THREE.Vector3, THREE.Vector3]> = [];
+          for (const [index, point] of series.points.entries()) {
+            const xError = series.xErrors?.[index] ?? 0;
+            const yError = series.yErrors?.[index] ?? 0;
+            if (xError > 0) {
+              errors.push([
+                planePoint(
+                  point.x - xError,
+                  point.y,
+                  expression.plane ?? this.plane,
+                  this.axes,
+                  this.zScale,
+                ),
+                planePoint(
+                  point.x + xError,
+                  point.y,
+                  expression.plane ?? this.plane,
+                  this.axes,
+                  this.zScale,
+                ),
+              ]);
+            }
+            if (yError > 0) {
+              errors.push([
+                planePoint(
+                  point.x,
+                  point.y - yError,
+                  expression.plane ?? this.plane,
+                  this.axes,
+                  this.zScale,
+                ),
+                planePoint(
+                  point.x,
+                  point.y + yError,
+                  expression.plane ?? this.plane,
+                  this.axes,
+                  this.zScale,
+                ),
+              ]);
+            }
+          }
+          const bars = makeLineSegments(errors, color);
+          if (bars) this.graphGroup.add(bars);
+        }
+        const plane = expression.plane ?? this.plane;
         const points = series.points.map((point) =>
-          planePoint(point.x, point.y, expression.plane ?? this.plane, this.axes, this.zScale),
+          planePoint(point.x, point.y, plane, this.axes, this.zScale),
         );
-        if (series.showLines) {
-          const line = makeLine(points, color);
+        if (plotType === "STEM") {
+          const valueAxisIsLog = plane === "xy"
+            ? this.axes.yLogScale
+            : this.axes.zLogScale;
+          const baseline = valueAxisIsLog ? 1 : 0;
+          const stems = series.points.map((point) => [
+            planePoint(point.x, baseline, plane, this.axes, this.zScale),
+            planePoint(point.x, point.y, plane, this.axes, this.zScale),
+          ] as [THREE.Vector3, THREE.Vector3]);
+          const stemLines = makeLineSegments(stems, color);
+          if (stemLines) this.graphGroup.add(stemLines);
+        } else if (series.showLines) {
+          const linePoints = plotType === "STEP"
+            ? expandStepPoints(series.points, series.stepWhere)
+            : series.points;
+          const plottedPoints = linePoints.map((point) =>
+            planePoint(point.x, point.y, plane, this.axes, this.zScale),
+          );
+          const line = makeLine(plottedPoints, color);
           if (line) this.graphGroup.add(line);
         }
         if (series.showPoints) {

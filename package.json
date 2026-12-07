@@ -17,7 +17,10 @@
     "test:rust": "cargo test --manifest-path engine/Cargo.toml"
   },
   "dependencies": {
+    "gifenc": "1.0.3",
+    "jspdf": "4.2.1",
     "mathlive": "0.111.4",
+    "svg2pdf.js": "2.9.0",
     "three": "^0.187.0"
   },
   "devDependencies": {

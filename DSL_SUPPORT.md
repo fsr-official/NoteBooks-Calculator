@@ -23,6 +23,58 @@ features that the Rust/WASM compiler and canvas actually implement.
 Unsupported native features must continue to produce diagnostics; they must
 not be silently ignored or displayed as if they worked.
 
+## Scientific figure export (outside the DSL)
+
+The MathLive editor can arrange expressions in one, two, or four panels and
+assign each expression to a panel. Panels share the current viewport and the
+selected X/Y scales: linear, base-10 logarithmic, or symmetric-logarithmic.
+Pan, zoom, and reset therefore apply to all panels together. Logarithmic views
+require positive coordinates and use positive reset bounds. The toolbar also
+exports this figure as vector SVG or PDF with configurable 40–1000 mm page
+dimensions (default 180 × 110 mm). DPI does not affect vector geometry or text.
+PDF text uses the standard Helvetica family and is not embedded. Labels remain
+plain text, not LaTeX typesetting. Export is disabled in 3D mode, and DSL mode
+remains single-panel. These controls are calculator features, not new syntax
+accepted by the production or native Desmos DSL.
+
+The MathLive expression panel's **Animate** control exports a slider sweep as
+a local GIF, using 2–60 frames, 20–1000 ms per frame, a maximum frame size of
+960 × 720 pixels, and a 20 MB output cap. The selected slider returns to its
+previous value after export. GIF animation is disabled in 3D mode and is not
+DSL syntax or a production compiler feature. EPS remains deferred because the
+current export does not embed fonts or typeset labels as LaTeX. MP4 remains
+deferred because WebCodecs codec support varies across browsers and devices;
+the evaluated browser toolkit would also add a substantial MPL-2.0 dependency.
+
+The standalone calculator's **Save JSON** and **Load JSON** controls use a
+separate versioned graph-spec format. It can preserve MathLive rows, DSL source
+and slider values, styling, panels, viewports, 3D camera state, and bounded
+imported tables. This persistence format is calculator-only; it does not add
+JSON directives or data syntax to either DSL.
+
+Local CSV and NumPy `.npy` files can also be imported in MathLive mode and
+mapped to numeric X/Y columns. Files are capped at 10 MB, CSV at 100,000 rows
+and 128 columns, and NumPy at 1,000,000 cells. Blank CSV cells become gaps;
+nonnumeric CSV columns are reported and skipped. NumPy accepts one- and
+two-dimensional numeric arrays with supported 32/64-bit float or up-to-32-bit
+integer dtypes. Imported data is local to the browser and is not yet a DSL
+construct. In MathLive mode, imported Y values can also be summarized as
+automatic-bin histograms, Tukey box plots, or Gaussian-kernel violin plots.
+Paired X/Y data also supports bounded hexbin density with a count colorbar.
+These are 2D-only UI features, limited to 100,000 samples; they are not accepted
+by the native or production DSL. Imported pairs can also be interpreted as
+polar angle/radius values (radians, non-negative radius), and three distinct
+non-negative columns can be normalized into a ternary triangle. These
+coordinate transforms are local MathLive-mode features, not DSL syntax.
+Structured imported grids also support filled contours from Z values and
+quiver/stream plots from U/V vectors. Each field plot requires a complete
+rectilinear grid with every X/Y pair exactly once and 2–24 unique positions per
+axis (at most 576 samples); missing or duplicate cells are rejected. Field
+plots require linear axes, are limited to 2D, and are not DSL constructs.
+Filled contours use eight color bands with piecewise-linear triangular
+interpolation and an optional scalar colorbar. Quiver arrows are scaled to grid
+spacing; streamlines use bounded integration and seed counts.
+
 ## Native 3D mode
 
 The standalone calculator now has a separate Three.js renderer, selected with
@@ -215,6 +267,7 @@ are errors rather than silently ignored values.
 | `xAxisArrowMode`, `yAxisArrowMode` | `none`, `positive`, `both` | **Rendered** as axis arrowheads |
 | `xAxisLabel`, `yAxisLabel` | String | **Rendered** beside the positive ends of the axes |
 | `degreeMode` | Boolean | **Rendered**; affects direct and inverse trigonometric functions in DSL expressions |
+| `theme` | `paper`, `night`, `monochrome` | **Rendered** in 2D canvas and SVG/PDF output |
 
 `showGrid`, `showXAxis`, `showYAxis`, `polarMode`, `xAxisScale`, and
 `yAxisScale` are deferred in the 2D reference and are not accepted settings.
@@ -223,7 +276,16 @@ are errors rather than silently ignored values.
 
 `latex`, `values=(...)`, `color`/`colour`, `hidden`, `points`, `lines`,
 `lineStyle`, `lineWidth`, `lineOpacity`, `pointStyle`, `pointSize`,
-`pointOpacity`, `drag`/`dragMode`. The deprecated `columnMode` is not accepted.
+`pointOpacity`, `xError`, `yError`, `plotType`, `stepWhere`, `drag`/`dragMode`.
+The deprecated `columnMode` is not accepted. Add `xError=(...)` to an x column
+and `yError=(...)` to a y column; each tuple must contain one non-negative
+magnitude per paired point. These render symmetric uncertainty bars in 2D and
+the selected plotting plane in 3D (without end caps in 3D). `plotType` accepts
+`line`, `step`, or `stem` and may be specified on either paired column; paired
+values must agree. `stepWhere` accepts `pre`, `post`, or `mid` for step series
+and defaults to `pre`. Step plots draw lines by default; `lines=false` disables
+them. Stem plots join each sample to zero, or to a positive baseline when the
+plotted value axis is logarithmic (the visible lower bound in 2D and 1 in 3D).
 The native renderer pairs columns by matching labels (`x`, `y`, `x_1`, `y_1`,
 and so on), plots finite numeric values, and supports point/line styling,
 visibility, and hexadecimal colors. Paired columns must have the same number

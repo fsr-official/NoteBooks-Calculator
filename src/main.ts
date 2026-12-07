@@ -1,8 +1,36 @@
-import "mathlive";
 import "mathlive/fonts.css";
 import "./style.css";
-import { Plot } from "./plot";
+import { Plot, type PlotExpression } from "./plot";
 import type { NativeGraphDocument, NativeTableColumn } from "./engine";
+import type { AxisScale } from "./viewport";
+import {
+  IMPORT_LIMITS,
+  parseCsv,
+  parseNpy,
+  type ImportedTable,
+} from "./data-import";
+import {
+  buildContourfPlot,
+  buildQuiverPlot,
+  buildStatisticalPlot,
+  buildStreamPlot,
+  MAX_STATISTICAL_SAMPLES,
+  polarToCartesian,
+  ternaryToCartesian,
+} from "./series";
+import {
+  clearFigureStylePresets,
+  readFigureStylePresets,
+  saveFigureStylePreset,
+  type FigureStylePreset,
+} from "./style-presets";
+import {
+  MAX_GRAPH_SPEC_BYTES,
+  parseGraphSpec,
+  serializeGraphSpec,
+  type ImportedPlotType,
+  type GraphSpec,
+} from "./graph-spec";
 
 type MathField = HTMLElement & {
   value: string;
@@ -12,6 +40,12 @@ type ExpressionRow = {
   id: string;
   color: string;
   visible: boolean;
+  lineWidth: number;
+  lineStyle: NonNullable<PlotExpression["lineStyle"]>;
+  annotationText: string;
+  annotationArrow: boolean;
+  annotationOffset: { x: number; y: number };
+  panel: HTMLSelectElement;
   root: HTMLElement;
   field: MathField;
   sliders: HTMLElement;
@@ -36,8 +70,18 @@ type SliderControl = {
   max: number;
   step: string;
 };
+type AnimationSliderChoice = {
+  label: string;
+  mode: "dsl" | "expression";
+  name: string;
+  control: SliderControl;
+};
 
 const palette = ["#14748a", "#c45a3d", "#8a63aa", "#4d7f58", "#bd8b28"];
+const MAX_DATA_MARKERS = 10_000;
+let importedTable: ImportedTable | undefined;
+let importedPlot: PlotExpression | undefined;
+let ternaryPreviousScales: { x: string; y: string } | undefined;
 const app = document.querySelector<HTMLDivElement>("#app");
 if (!app) throw new Error("Calculator root element is missing.");
 
@@ -67,10 +111,30 @@ app.innerHTML = `
         <span class="dsl-toggle-state">Off</span>
       </button>
     </header>
+    <nav class="mobile-view-tabs" aria-label="Calculator view">
+      <button type="button" data-mobile-view="graph" aria-pressed="true">Graph</button>
+      <button type="button" data-mobile-view="expressions" aria-pressed="false">Expressions</button>
+    </nav>
     <div class="workspace">
       <aside class="expressions" aria-label="Expressions">
         <div class="panel-heading">
           <h1>Expressions</h1>
+          <div class="panel-actions">
+            <button class="import-data-button" type="button" aria-controls="data-import">
+              Import data
+            </button>
+            <button type="button" data-animation-open disabled>Animate</button>
+            <button type="button" data-spec-export>Save JSON</button>
+            <button type="button" data-spec-import>Load JSON</button>
+          </div>
+          <input class="graph-spec-file" type="file" accept=".json,application/json" aria-label="Choose a graph specification" hidden>
+          <input
+            class="data-file-input"
+            type="file"
+            accept=".csv,.npy,text/csv,application/octet-stream"
+            aria-label="Choose a CSV or NumPy data file"
+            hidden
+          >
         </div>
         <div class="expression-table-wrap">
           <table class="expression-table">
@@ -84,6 +148,110 @@ app.innerHTML = `
             <tbody class="expression-list"></tbody>
           </table>
         </div>
+        <section class="imported-data" id="data-import" aria-label="Imported data" hidden>
+          <div class="imported-data-heading">
+            <h2>Data table</h2>
+            <button type="button" class="remove-imported-data">Remove</button>
+          </div>
+          <p class="imported-data-status" role="status" aria-live="polite"></p>
+          <div class="data-column-mapping">
+            <label>
+              X
+              <select aria-label="X data column"></select>
+            </label>
+            <label>
+              Y
+              <select aria-label="Y data column"></select>
+            </label>
+            <label class="imported-third-column" hidden>
+              C
+              <select aria-label="Third data column"></select>
+            </label>
+            <label class="imported-field-column" hidden>
+              Z
+              <select aria-label="Z data column"></select>
+            </label>
+            <label class="imported-field-column" hidden>
+              U
+              <select aria-label="U data column"></select>
+            </label>
+            <label class="imported-field-column" hidden>
+              V
+              <select aria-label="V data column"></select>
+            </label>
+            <label>
+              Plot
+              <select aria-label="Imported data plot type">
+                <option value="LINE">Line</option>
+                <option value="STEP">Step</option>
+                <option value="STEM">Stem</option>
+                <option value="HISTOGRAM">Histogram (Y values)</option>
+                <option value="BOX">Box plot (Y values)</option>
+                <option value="VIOLIN">Violin plot (Y values)</option>
+                <option value="HEXBIN">Hexbin density (X/Y)</option>
+                <option value="CONTOURF">Filled contours (X/Y/Z)</option>
+                <option value="QUIVER">Vector arrows (X/Y/U/V)</option>
+                <option value="STREAM">Streamlines (X/Y/U/V)</option>
+                <option value="POLAR">Polar (angle/radius)</option>
+                <option value="TERNARY">Ternary (A/B/C)</option>
+              </select>
+            </label>
+            <label class="imported-marker-toggle">
+              Show markers
+              <input type="checkbox" class="imported-show-points" checked aria-label="Show imported data markers">
+            </label>
+            <label>
+              Marker
+              <select class="imported-point-style" aria-label="Imported data marker style">
+                <option value="POINT">Point</option>
+                <option value="OPEN">Open circle</option>
+                <option value="SQUARE">Square</option>
+                <option value="TRIANGLE">Triangle</option>
+                <option value="DIAMOND">Diamond</option>
+                <option value="CROSS">Cross</option>
+                <option value="PLUS">Plus</option>
+                <option value="STAR">Star</option>
+              </select>
+            </label>
+            <label class="imported-marker-size">
+              Marker size
+              <span>
+                <input type="range" class="imported-point-size" min="2" max="24" step="1" value="9" aria-label="Imported data marker size">
+                <output class="imported-point-size-output">9 px</output>
+              </span>
+            </label>
+            <label>
+              Color by
+              <select class="imported-color-by" aria-label="Color imported markers by">
+                <option value="NONE">None</option>
+                <option value="X">X data</option>
+                <option value="Y">Y data</option>
+              </select>
+            </label>
+            <label>
+              Colormap
+              <select class="imported-color-map" aria-label="Imported plot colormap" disabled>
+                <option value="viridis">Viridis</option>
+                <option value="plasma">Plasma</option>
+                <option value="cividis">Cividis</option>
+              </select>
+            </label>
+            <label class="imported-colorbar-toggle">
+              <input type="checkbox" class="imported-show-colorbar" aria-label="Show imported data colorbar" disabled>
+              Colorbar
+            </label>
+            <label class="imported-step-control" hidden>
+              Step position
+              <select aria-label="Step position">
+                <option value="PRE">Pre</option>
+                <option value="POST">Post</option>
+                <option value="MID">Mid</option>
+              </select>
+            </label>
+          </div>
+          <button type="button" class="plot-imported-data">Plot selected columns</button>
+          <div class="imported-data-preview"></div>
+        </section>
         <section id="dsl-editor" class="dsl-editor" aria-label="Desmos DSL input" hidden>
           <label for="dsl-source">Desmos DSL</label>
           <textarea id="dsl-source" spellcheck="false">@curve [color=#14748a]: y=sin(x)
@@ -128,6 +296,94 @@ app.innerHTML = `
             <span class="control-rule"></span>
             <button type="button" data-reset aria-label="Reset graph view">Reset</button>
           </div>
+          <div class="export-controls" role="group" aria-label="Export graph">
+            <button type="button" data-export="svg">Export SVG</button>
+            <button type="button" data-export="pdf">Export PDF</button>
+          </div>
+          <div class="figure-controls">
+            <label>
+              Size
+              <span class="figure-size-inputs">
+                <input aria-label="Figure width in millimeters" data-figure-size="width" type="number" min="40" max="1000" step="1" value="180" required>
+                <span aria-hidden="true">×</span>
+                <input aria-label="Figure height in millimeters" data-figure-size="height" type="number" min="40" max="1000" step="1" value="110" required>
+                <span aria-hidden="true">mm</span>
+              </span>
+            </label>
+            <label>
+              Theme
+              <select aria-label="Figure theme" data-figure-theme>
+                <option value="paper">Paper</option>
+                <option value="night">Night</option>
+                <option value="monochrome">Monochrome</option>
+              </select>
+            </label>
+            <details class="figure-style-presets">
+              <summary>Styles</summary>
+              <div class="figure-style-menu">
+                <label>
+                  Saved
+                  <select aria-label="Saved figure style" data-style-preset>
+                    <option value="">Choose style…</option>
+                  </select>
+                </label>
+                <label>
+                  Name
+                  <input aria-label="Figure style name" data-style-name type="text" maxlength="48">
+                </label>
+                <button type="button" data-save-style>Save style</button>
+                <button type="button" data-clear-styles>Clear saved styles</button>
+              </div>
+            </details>
+            <label>
+              <input aria-label="Show graph grid" data-figure-grid type="checkbox" checked>
+              Grid
+            </label>
+            <label>
+              <input aria-label="Show origin axes" data-figure-axes type="checkbox" checked>
+              Axes
+            </label>
+            <label>
+              <input aria-label="Show plot frame" data-figure-frame type="checkbox">
+              Frame
+            </label>
+            <label>
+              Ticks
+              <select aria-label="Axis tick direction" data-figure-ticks>
+                <option value="none">None</option>
+                <option value="outside">Outside</option>
+                <option value="inside">Inside</option>
+              </select>
+            </label>
+            <label>
+              <input aria-label="Show graph legend" data-figure-legend type="checkbox">
+              Legend
+            </label>
+            <label>
+              Layout
+              <select aria-label="Figure layout" data-figure-layout>
+                <option value="1x1">1 panel</option>
+                <option value="1x2">2 panels</option>
+                <option value="2x2">4 panels</option>
+              </select>
+            </label>
+            <label>
+              X axis
+              <select aria-label="X axis scale" data-figure-scale="x">
+                <option value="linear">Linear</option>
+                <option value="log">Log</option>
+                <option value="symlog">Symlog</option>
+              </select>
+            </label>
+            <label>
+              Y axis
+              <select aria-label="Y axis scale" data-figure-scale="y">
+                <option value="linear">Linear</option>
+                <option value="log">Log</option>
+                <option value="symlog">Symlog</option>
+              </select>
+            </label>
+          </div>
           <div class="dimension-controls">
             <button type="button" class="dimension-toggle" aria-pressed="false">3D</button>
             <label class="plane-select" hidden>
@@ -162,12 +418,42 @@ app.innerHTML = `
         </div>
       </section>
     </div>
+    <dialog class="animation-dialog" aria-labelledby="animation-title">
+      <form class="animation-form">
+        <h2 id="animation-title">Animate a slider</h2>
+        <label>
+          Slider
+          <select data-animation-slider></select>
+        </label>
+        <label>
+          Frames
+          <input data-animation-frames type="number" min="2" max="60" step="1" value="24" required>
+        </label>
+        <label>
+          Frame delay
+          <span>
+            <input data-animation-delay type="number" min="20" max="1000" step="10" value="80" required>
+            ms
+          </span>
+        </label>
+        <p class="animation-limits">
+          Sweeps the slider’s full range. Up to 60 frames at 960 × 720 pixels.
+        </p>
+        <p class="animation-status" data-animation-status role="status" aria-live="polite"></p>
+        <div class="animation-actions">
+          <button type="button" data-animation-close>Cancel</button>
+          <button type="button" data-animation-start>Export GIF</button>
+        </div>
+      </form>
+    </dialog>
   </main>
 `;
 
 const expressionTable = requiredElement<HTMLElement>(app, ".expression-table-wrap");
 const expressionList = requiredElement<HTMLTableSectionElement>(app, ".expression-list");
 const workspace = requiredElement<HTMLElement>(app, ".workspace");
+const expressionsPanel = requiredElement<HTMLElement>(app, ".expressions");
+const graphPanel = requiredElement<HTMLElement>(app, ".graph-panel");
 const sidebarResizer = requiredElement<HTMLElement>(app, ".sidebar-resizer");
 const canvas = requiredElement<HTMLCanvasElement>(app, ".plot-canvas");
 const threeContainer = requiredElement<HTMLElement>(app, ".plot-3d");
@@ -187,10 +473,125 @@ const dimensionToggle = requiredElement<HTMLButtonElement>(app, ".dimension-togg
 const planeSelect = requiredElement<HTMLSelectElement>(app, ".plane-select select");
 const planeControl = requiredElement<HTMLElement>(app, ".plane-select");
 const axisScaleControls = requiredElement<HTMLElement>(app, ".axis-scale-controls");
+const svgExportButton = requiredElement<HTMLButtonElement>(app, '[data-export="svg"]');
+const pdfExportButton = requiredElement<HTMLButtonElement>(app, '[data-export="pdf"]');
+const animationOpenButton = requiredElement<HTMLButtonElement>(app, "[data-animation-open]");
+const animationDialog = requiredElement<HTMLDialogElement>(app, ".animation-dialog");
+const animationSliderInput = requiredElement<HTMLSelectElement>(app, "[data-animation-slider]");
+const animationFramesInput = requiredElement<HTMLInputElement>(app, "[data-animation-frames]");
+const animationDelayInput = requiredElement<HTMLInputElement>(app, "[data-animation-delay]");
+const animationStatus = requiredElement<HTMLElement>(app, "[data-animation-status]");
+const animationCloseButton = requiredElement<HTMLButtonElement>(app, "[data-animation-close]");
+const animationStartButton = requiredElement<HTMLButtonElement>(app, "[data-animation-start]");
+const graphSpecExportButton = requiredElement<HTMLButtonElement>(app, "[data-spec-export]");
+const graphSpecImportButton = requiredElement<HTMLButtonElement>(app, "[data-spec-import]");
+const graphSpecFileInput = requiredElement<HTMLInputElement>(app, ".graph-spec-file");
+const figureLayoutInput = requiredElement<HTMLSelectElement>(app, "[data-figure-layout]");
+const figureThemeInput = requiredElement<HTMLSelectElement>(app, "[data-figure-theme]");
+const figureStylePresetInput = requiredElement<HTMLSelectElement>(app, "[data-style-preset]");
+const figureStyleNameInput = requiredElement<HTMLInputElement>(app, "[data-style-name]");
+const saveFigureStyleButton = requiredElement<HTMLButtonElement>(app, "[data-save-style]");
+const clearFigureStylesButton = requiredElement<HTMLButtonElement>(app, "[data-clear-styles]");
+const figureGridInput = requiredElement<HTMLInputElement>(app, "[data-figure-grid]");
+const figureAxesInput = requiredElement<HTMLInputElement>(app, "[data-figure-axes]");
+const figureFrameInput = requiredElement<HTMLInputElement>(app, "[data-figure-frame]");
+const figureTickInput = requiredElement<HTMLSelectElement>(app, "[data-figure-ticks]");
+const figureLegendInput = requiredElement<HTMLInputElement>(app, "[data-figure-legend]");
+const figureScaleInputs = {
+  x: requiredElement<HTMLSelectElement>(app, '[data-figure-scale="x"]'),
+  y: requiredElement<HTMLSelectElement>(app, '[data-figure-scale="y"]'),
+};
+const figureSizeInputs = {
+  width: requiredElement<HTMLInputElement>(app, '[data-figure-size="width"]'),
+  height: requiredElement<HTMLInputElement>(app, '[data-figure-size="height"]'),
+};
+const figureControls = requiredElement<HTMLElement>(app, ".figure-controls");
+let savedFigureStyles: FigureStylePreset[] = [];
+const importDataButton = requiredElement<HTMLButtonElement>(app, ".import-data-button");
+const dataFileInput = requiredElement<HTMLInputElement>(app, ".data-file-input");
+const importedDataPanel = requiredElement<HTMLElement>(app, ".imported-data");
+const importedDataStatus = requiredElement<HTMLElement>(app, ".imported-data-status");
+const importedDataPreview = requiredElement<HTMLElement>(app, ".imported-data-preview");
+const xDataColumn = requiredElement<HTMLSelectElement>(app, '[aria-label="X data column"]');
+const yDataColumn = requiredElement<HTMLSelectElement>(app, '[aria-label="Y data column"]');
+const thirdDataColumn = requiredElement<HTMLSelectElement>(
+  app,
+  '[aria-label="Third data column"]',
+);
+const zDataColumn = requiredElement<HTMLSelectElement>(app, '[aria-label="Z data column"]');
+const uDataColumn = requiredElement<HTMLSelectElement>(app, '[aria-label="U data column"]');
+const vDataColumn = requiredElement<HTMLSelectElement>(app, '[aria-label="V data column"]');
+const fieldColumnControls = Array.from(app.querySelectorAll<HTMLElement>(".imported-field-column"));
+const thirdColumnControl = requiredElement<HTMLElement>(app, ".imported-third-column");
+const importedPlotType = requiredElement<HTMLSelectElement>(
+  app,
+  '[aria-label="Imported data plot type"]',
+);
+const importedStepControl = requiredElement<HTMLElement>(app, ".imported-step-control");
+const importedStepWhere = requiredElement<HTMLSelectElement>(
+  app,
+  '[aria-label="Step position"]',
+);
+const importedShowPoints = requiredElement<HTMLInputElement>(app, ".imported-show-points");
+const importedPointStyle = requiredElement<HTMLSelectElement>(app, ".imported-point-style");
+const importedPointSize = requiredElement<HTMLInputElement>(app, ".imported-point-size");
+const importedPointSizeOutput = requiredElement<HTMLOutputElement>(
+  app,
+  ".imported-point-size-output",
+);
+const importedColorBy = requiredElement<HTMLSelectElement>(app, ".imported-color-by");
+const importedColorMap = requiredElement<HTMLSelectElement>(app, ".imported-color-map");
+const importedShowColorbar = requiredElement<HTMLInputElement>(app, ".imported-show-colorbar");
+const plotImportedDataButton = requiredElement<HTMLButtonElement>(app, ".plot-imported-data");
+const removeImportedDataButton = requiredElement<HTMLButtonElement>(
+  app,
+  ".remove-imported-data",
+);
+const mobileViewButtons = Array.from(
+  app.querySelectorAll<HTMLButtonElement>("[data-mobile-view]"),
+);
+const mobileViewport = window.matchMedia("(max-width: 760px)");
+let mobileView: "graph" | "expressions" = "graph";
 
 let nextId = 1;
 const rows: ExpressionRow[] = [];
 const dslSliderControls = new Map<string, SliderControl>();
+let animationChoices: AnimationSliderChoice[] = [];
+let isGifExporting = false;
+expressionList.inert = true;
+expressionList.setAttribute("aria-busy", "true");
+let mathLivePromise: Promise<boolean> | undefined;
+
+function ensureMathLive(): Promise<boolean> {
+  if (mathLivePromise) return mathLivePromise;
+
+  const initialValues = rows.map((row) => row.field.value);
+  expressionList.inert = true;
+  expressionList.setAttribute("aria-busy", "true");
+  status.textContent = "Loading math editor…";
+  mathLivePromise = import("mathlive")
+    .then(async () => {
+      await customElements.whenDefined("math-field");
+      rows.forEach((row, index) => {
+        row.field.value = initialValues[index] ?? "";
+      });
+      expressionList.inert = false;
+      expressionList.removeAttribute("aria-busy");
+      status.textContent = "";
+      status.classList.remove("status-error");
+      return true;
+    })
+    .catch((error: unknown) => {
+      expressionList.removeAttribute("aria-busy");
+      status.textContent = error instanceof Error
+        ? `Math editor could not load: ${error.message}`
+        : "Math editor could not load. Reload the page to retry.";
+      status.classList.add("status-error");
+      return false;
+    });
+  return mathLivePromise;
+}
+
 let selectedPlane: "xy" | "xz" | "yz" = "xy";
 const axisScaleInputs = {
   x: requiredElement<HTMLInputElement>(axisScaleControls, '[data-axis-scale="x"]'),
@@ -243,6 +644,7 @@ const plot = new Plot(
 );
 
 function renderDslSliders(graph: NativeGraphDocument | undefined): void {
+  if (isGifExporting && !graph) return;
   const sliders: SliderItem[] = (graph?.expressions ?? []).filter(
     (expression): expression is SliderExpression =>
       Boolean(expression.variableName && expression.sliderBounds),
@@ -256,6 +658,7 @@ function renderDslSliders(graph: NativeGraphDocument | undefined): void {
   renderSliders(dslSliders, dslSliderControls, sliders, (name, value) => {
     plot.setDslVariable(name, value);
   });
+  updateAnimationControls();
 }
 
 function renderDslContent(graph: NativeGraphDocument | undefined): void {
@@ -329,6 +732,7 @@ function renderDslContent(graph: NativeGraphDocument | undefined): void {
 function renderExpressionSliders(
   variables: Array<{ expressionId: string; name: string; value: number }>,
 ): void {
+  if (isGifExporting && variables.length === 0) return;
   for (const row of rows) {
     const rowVariables = variables
       .filter((variable) => variable.expressionId === row.id)
@@ -337,6 +741,7 @@ function renderExpressionSliders(
       plot.setExpressionVariable(name, value);
     });
   }
+  updateAnimationControls();
 }
 
 function renderSliders(
@@ -405,21 +810,777 @@ function renderSliders(
   }
 }
 
-function updatePlot(): void {
-  plot.setExpressions(expressionInputs());
-  status.textContent = "";
-  status.classList.remove("status-error");
+function updateAnimationControls(): void {
+  if (isGifExporting) return;
+  const is3d = dimensionToggle.getAttribute("aria-pressed") === "true";
+  animationChoices = dslPanel.hidden
+    ? rows.flatMap((row) =>
+        [...row.sliderControls].map(([name, control]) => ({
+          label: `${name} (${row.id})`,
+          mode: "expression" as const,
+          name,
+          control,
+        })),
+      )
+    : [...dslSliderControls].map(([name, control]) => ({
+        label: name,
+        mode: "dsl" as const,
+        name,
+        control,
+      }));
+  animationSliderInput.replaceChildren(
+    ...animationChoices.map((choice, index) => new Option(choice.label, String(index))),
+  );
+  animationOpenButton.disabled = is3d || animationChoices.length === 0;
+  animationOpenButton.title = is3d
+    ? "GIF animation export is available only in 2D mode."
+    : animationChoices.length === 0
+      ? "Add a slider to animate the graph."
+      : "";
 }
 
+function updateFigureOptions(): void {
+  const [rowsCount, columnsCount] = figureLayoutInput.value.split("x").map(Number);
+  const panelCount = rowsCount * columnsCount;
+  for (const row of rows) {
+    const panelLabel = row.panel.closest(".expression-panel-control");
+    if (panelLabel instanceof HTMLLabelElement) panelLabel.hidden = panelCount === 1;
+    for (const option of row.panel.options) {
+      option.disabled = Number(option.value) > panelCount;
+    }
+    if (Number(row.panel.value) > panelCount) row.panel.value = "1";
+  }
+  plot.setFigureOptions(
+    { rows: rowsCount, columns: columnsCount, gapMm: panelCount === 1 ? 0 : 4 },
+    {
+      x: parseAxisScale(figureScaleInputs.x.value),
+      y: parseAxisScale(figureScaleInputs.y.value),
+    },
+  );
+}
+
+function updateAxisAppearance(): void {
+  const tickDirection = figureTickInput.value;
+  if (tickDirection !== "none" && tickDirection !== "inside" && tickDirection !== "outside") {
+    throw new Error(`Unsupported axis tick direction: ${tickDirection}.`);
+  }
+  plot.setAxisAppearance({
+    showGrid: figureGridInput.checked,
+    showAxes: figureAxesInput.checked,
+    showFrame: figureFrameInput.checked,
+    tickDirection,
+    showLegend: figureLegendInput.checked,
+  });
+}
+
+function reportStyleError(error: unknown): void {
+  status.textContent = error instanceof Error
+    ? error.message
+    : "The figure style could not be saved or loaded.";
+  status.classList.add("status-error");
+}
+
+function renderSavedFigureStyles(selectedName = ""): void {
+  figureStylePresetInput.replaceChildren(new Option("Choose style…", ""));
+  for (const preset of savedFigureStyles) {
+    figureStylePresetInput.add(new Option(preset.name, preset.name));
+  }
+  figureStylePresetInput.value = selectedName;
+}
+
+function loadSavedFigureStyles(): void {
+  try {
+    savedFigureStyles = readFigureStylePresets(window.localStorage);
+    renderSavedFigureStyles();
+  } catch (error) {
+    reportStyleError(error);
+  }
+}
+
+function readFigureTheme(): "paper" | "night" | "monochrome" {
+  const theme = figureThemeInput.value;
+  if (theme === "paper" || theme === "night" || theme === "monochrome") return theme;
+  throw new Error(`Unsupported figure theme: ${theme}.`);
+}
+
+function readFigureTickDirection(): "none" | "inside" | "outside" {
+  const direction = figureTickInput.value;
+  if (direction === "none" || direction === "inside" || direction === "outside") {
+    return direction;
+  }
+  throw new Error(`Unsupported axis tick direction: ${direction}.`);
+}
+
+function currentFigureStyle(): Omit<FigureStylePreset, "name"> {
+  return {
+    theme: readFigureTheme(),
+    showGrid: figureGridInput.checked,
+    showAxes: figureAxesInput.checked,
+    showFrame: figureFrameInput.checked,
+    tickDirection: readFigureTickDirection(),
+    showLegend: figureLegendInput.checked,
+  };
+}
+
+function parseAxisScale(value: string): AxisScale {
+  if (value === "linear" || value === "log" || value === "symlog") return value;
+  throw new Error(`Unsupported axis scale: ${value}`);
+}
+
+function isStatisticalPlotType(
+  value: string,
+): value is
+  | "HISTOGRAM"
+  | "BOX"
+  | "VIOLIN"
+  | "HEXBIN"
+  | "CONTOURF"
+  | "QUIVER"
+  | "STREAM" {
+  return value === "HISTOGRAM" || value === "BOX" || value === "VIOLIN" ||
+    value === "HEXBIN" || value === "CONTOURF" || value === "QUIVER" ||
+    value === "STREAM";
+}
+
+function syncFigureControls(is3d = dimensionToggle.getAttribute("aria-pressed") === "true"): void {
+  const disabled = is3d || !dslPanel.hidden;
+  figureControls.hidden = disabled;
+  const statisticalPlot = isStatisticalPlotType(importedPlotType.value);
+  const colorizedFieldPlot = importedPlotType.value === "CONTOURF";
+  const colorbarPlot = importedPlotType.value === "HEXBIN" || colorizedFieldPlot;
+  const fieldPlot = colorizedFieldPlot || importedPlotType.value === "QUIVER" ||
+    importedPlotType.value === "STREAM";
+  const ternaryPlot = importedPlotType.value === "TERNARY" ||
+    importedPlot?.tableSeries?.some((series) => series.coordinateType === "TERNARY") === true;
+  for (const control of [
+    importedPlotType,
+    importedStepWhere,
+    importedShowPoints,
+    importedPointStyle,
+    importedPointSize,
+    importedColorBy,
+    zDataColumn,
+    uDataColumn,
+    vDataColumn,
+  ]) {
+    control.disabled = disabled;
+    control.title = disabled
+      ? "Imported plotting is available only in 2D expression mode."
+      : "";
+  }
+  if (statisticalPlot) {
+    for (const control of [
+      importedShowPoints,
+      importedPointStyle,
+      importedPointSize,
+      importedColorBy,
+    ]) {
+      control.disabled = true;
+      control.title = "Marker styling is unavailable for statistical plots.";
+    }
+  }
+  for (const control of [zDataColumn, uDataColumn, vDataColumn]) {
+    control.disabled = disabled || !fieldPlot;
+    control.title = fieldPlot
+      ? "Choose columns on a complete rectilinear grid."
+      : "";
+  }
+  importedColorMap.disabled = disabled ||
+    (statisticalPlot && !colorbarPlot) ||
+    (!colorbarPlot && importedColorBy.value === "NONE");
+  importedShowColorbar.disabled = disabled ||
+    (statisticalPlot && !colorbarPlot) ||
+    (!colorbarPlot && importedColorBy.value === "NONE");
+  for (const input of Object.values(figureScaleInputs)) {
+    input.disabled = disabled || ternaryPlot;
+    input.title = ternaryPlot
+      ? "Ternary plots use a fixed linear axis range."
+      : "";
+  }
+  for (const row of rows) {
+    row.panel.disabled = disabled;
+    for (const control of row.root.querySelectorAll<HTMLInputElement>(
+      ".expression-annotation-text, .expression-annotation-arrow, .expression-annotation-offset-x, .expression-annotation-offset-y",
+    )) {
+      control.disabled = disabled;
+      control.title = disabled
+        ? "Annotations are available only in 2D expression mode."
+        : "";
+    }
+  }
+}
+
+function updateFigureSize(): boolean {
+  if (!figureSizeInputs.width.checkValidity() || !figureSizeInputs.height.checkValidity()) {
+    status.textContent = "Figure dimensions must be between 40 and 1000 mm.";
+    status.classList.add("status-error");
+    return false;
+  }
+  plot.setFigureSize({
+    widthMm: figureSizeInputs.width.valueAsNumber,
+    heightMm: figureSizeInputs.height.valueAsNumber,
+  });
+  status.textContent = "";
+  status.classList.remove("status-error");
+  return true;
+}
+
+function updatePlot(): boolean {
+  try {
+    plot.setExpressions(expressionInputs());
+    status.textContent = "";
+    status.classList.remove("status-error");
+    return true;
+  } catch (error) {
+    status.textContent = error instanceof Error
+      ? error.message
+      : "The graph could not be updated.";
+    status.classList.add("status-error");
+    return false;
+  }
+}
+
+function makeColumnOption(name: string, value: string): HTMLOptionElement {
+  const option = document.createElement("option");
+  option.value = value;
+  option.textContent = name;
+  return option;
+}
+
+function renderImportedData(table: ImportedTable): void {
+  importedTable = table;
+  importedPlot = undefined;
+  importedDataPanel.hidden = false;
+  xDataColumn.replaceChildren();
+  yDataColumn.replaceChildren();
+  thirdDataColumn.replaceChildren();
+  zDataColumn.replaceChildren();
+  uDataColumn.replaceChildren();
+  vDataColumn.replaceChildren();
+  const needsRowIndex = table.columns.length === 1 && table.columns[0].name !== "index";
+  const columns = needsRowIndex
+    ? [{
+      name: "Row index",
+      values: Array.from({ length: table.rowCount }, (_, index) => index),
+    }, ...table.columns]
+    : table.columns;
+  for (const [index, column] of columns.entries()) {
+    const isSyntheticIndex = needsRowIndex && index === 0;
+    const optionValue = isSyntheticIndex ? "__row_index__" : `column:${column.name}`;
+    xDataColumn.append(makeColumnOption(column.name, optionValue));
+    yDataColumn.append(makeColumnOption(column.name, optionValue));
+    thirdDataColumn.append(makeColumnOption(column.name, optionValue));
+    zDataColumn.append(makeColumnOption(column.name, optionValue));
+    uDataColumn.append(makeColumnOption(column.name, optionValue));
+    vDataColumn.append(makeColumnOption(column.name, optionValue));
+    if (isSyntheticIndex) xDataColumn.selectedIndex = index;
+    if (index === Math.min(1, columns.length - 1)) {
+      yDataColumn.selectedIndex = index;
+    }
+    if (index === Math.min(2, columns.length - 1)) {
+      thirdDataColumn.selectedIndex = index;
+    }
+    if (index === Math.min(2, columns.length - 1)) zDataColumn.selectedIndex = index;
+    if (index === Math.min(2, columns.length - 1)) uDataColumn.selectedIndex = index;
+    if (index === Math.min(3, columns.length - 1)) vDataColumn.selectedIndex = index;
+  }
+  if (!needsRowIndex) xDataColumn.selectedIndex = 0;
+  const skipped = table.ignoredColumns?.length
+    ? ` Text columns skipped: ${table.ignoredColumns.join(", ")}.`
+    : "";
+  importedDataStatus.classList.remove("status-error");
+  importedDataStatus.textContent =
+    `Loaded ${table.sourceName} with ${table.rowCount} rows.${skipped}`;
+
+  const preview = document.createElement("table");
+  preview.className = "dsl-data-table imported-data-table";
+  preview.setAttribute("aria-label", `Preview of ${table.sourceName}`);
+  const header = document.createElement("thead");
+  const headerRow = document.createElement("tr");
+  for (const column of table.columns) {
+    const cell = document.createElement("th");
+    cell.scope = "col";
+    cell.textContent = column.name;
+    headerRow.append(cell);
+  }
+  header.append(headerRow);
+  const body = document.createElement("tbody");
+  for (let rowIndex = 0; rowIndex < Math.min(table.rowCount, 8); rowIndex += 1) {
+    const row = document.createElement("tr");
+    for (const column of table.columns) {
+      const cell = document.createElement("td");
+      const value = column.values[rowIndex];
+      cell.textContent = value === null || value === undefined ? "—" : String(value);
+      row.append(cell);
+    }
+    body.append(row);
+  }
+  preview.append(header, body);
+  importedDataPreview.replaceChildren(preview);
+  updatePlot();
+}
+
+function selectedColumnValues(name: string): Array<number | null> {
+  if (!importedTable) return [];
+  if (name === "__row_index__") {
+    return Array.from({ length: importedTable.rowCount }, (_, index) => index);
+  }
+  const columnName = name.startsWith("column:") ? name.slice("column:".length) : "";
+  return importedTable.columns.find((column) => column.name === columnName)?.values ?? [];
+}
+
+function createTernaryGrid(): NonNullable<PlotExpression["tableSeries"]> {
+  const height = Math.sqrt(3) / 2;
+  const a = { x: 0, y: 0 };
+  const b = { x: 1, y: 0 };
+  const c = { x: 0.5, y: height };
+  const makeSeries = (
+    label: string,
+    points: Array<{ x: number; y: number }>,
+  ): NonNullable<PlotExpression["tableSeries"]>[number] => ({
+    xLabel: label,
+    yLabel: label,
+    points,
+    color: "#71827f",
+    visible: true,
+    showPoints: false,
+    showLines: true,
+    lineWidth: 0.8,
+    lineOpacity: 0.7,
+  });
+  const grid = [makeSeries("Ternary frame", [a, b, c, a])];
+  for (let index = 1; index < 5; index += 1) {
+    const fraction = index / 5;
+    grid.push(
+      makeSeries(`Ternary A=${fraction}`, [
+        { x: 1 - fraction, y: 0 },
+        { x: 0.5 * (1 - fraction), y: height * (1 - fraction) },
+      ]),
+      makeSeries(`Ternary B=${fraction}`, [
+        { x: fraction, y: 0 },
+        { x: fraction + 0.5 * (1 - fraction), y: height * (1 - fraction) },
+      ]),
+      makeSeries(`Ternary C=${fraction}`, [
+        { x: 0.5 * fraction, y: height * fraction },
+        { x: 1 - 0.5 * fraction, y: height * fraction },
+      ]),
+    );
+  }
+  return grid;
+}
+
+function plotImportedData(): void {
+  if (!importedTable) return;
+  const plotType = importedPlotType.value;
+  const statisticalPlot = isStatisticalPlotType(plotType);
+  const contourPlot = plotType === "CONTOURF";
+  const vectorPlot = plotType === "QUIVER" || plotType === "STREAM";
+  const fieldPlot = contourPlot || vectorPlot;
+  const ternaryPlot = plotType === "TERNARY";
+  const polarPlot = plotType === "POLAR";
+  const wasTernary = importedPlot?.tableSeries?.some(
+    (series) => series.coordinateType === "TERNARY",
+  ) ?? false;
+  const xName = xDataColumn.value;
+  const yName = yDataColumn.value;
+  if (xName === yName) {
+    importedDataStatus.textContent = "Choose different columns for X and Y.";
+    importedDataStatus.classList.add("status-error");
+    return;
+  }
+  const thirdName = thirdDataColumn.value;
+  const zName = zDataColumn.value;
+  const uName = uDataColumn.value;
+  const vName = vDataColumn.value;
+  if (ternaryPlot && (thirdName === xName || thirdName === yName)) {
+    importedDataStatus.textContent = "Choose three different columns for ternary values A, B, and C.";
+    importedDataStatus.classList.add("status-error");
+    return;
+  }
+  if (
+    (contourPlot && (zName === xName || zName === yName)) ||
+    (vectorPlot &&
+      (uName === xName || uName === yName || vName === xName || vName === yName || uName === vName))
+  ) {
+    importedDataStatus.textContent = contourPlot
+      ? "Choose different columns for X, Y, and Z."
+      : "Choose four different columns for X, Y, U, and V.";
+    importedDataStatus.classList.add("status-error");
+    return;
+  }
+  if (
+    fieldPlot &&
+    (figureScaleInputs.x.value !== "linear" || figureScaleInputs.y.value !== "linear")
+  ) {
+    importedDataStatus.textContent = "Contour and vector field plots require linear X and Y axes.";
+    importedDataStatus.classList.add("status-error");
+    return;
+  }
+  const xValues = selectedColumnValues(xName);
+  const yValues = selectedColumnValues(yName);
+  const thirdValues = ternaryPlot ? selectedColumnValues(thirdName) : [];
+  const zValues = contourPlot ? selectedColumnValues(zName) : [];
+  const uValues = vectorPlot ? selectedColumnValues(uName) : [];
+  const vValues = vectorPlot ? selectedColumnValues(vName) : [];
+  const points: Array<{ x: number; y: number }> = [];
+  const scalarField: Array<{ x: number; y: number; value: number }> = [];
+  const vectorField: Array<{ x: number; y: number; u: number; v: number }> = [];
+  let missingRows = 0;
+  for (let index = 0; index < Math.min(xValues.length, yValues.length); index += 1) {
+    const x = xValues[index];
+    const y = yValues[index];
+    if (x === null || y === null || !Number.isFinite(x) || !Number.isFinite(y)) {
+      missingRows += 1;
+      continue;
+    }
+    if (ternaryPlot) {
+      const third = thirdValues[index];
+      if (third === null || third === undefined || !Number.isFinite(third)) {
+        missingRows += 1;
+        continue;
+      }
+      try {
+        points.push(ternaryToCartesian(x, y, third));
+      } catch (error) {
+        importedDataStatus.textContent =
+          `${error instanceof Error ? error.message : "Invalid ternary values"} (row ${index + 2}).`;
+        importedDataStatus.classList.add("status-error");
+        return;
+      }
+    } else if (polarPlot) {
+      try {
+        points.push(polarToCartesian(x, y));
+      } catch (error) {
+        importedDataStatus.textContent =
+          `${error instanceof Error ? error.message : "Invalid polar values"} (row ${index + 2}).`;
+        importedDataStatus.classList.add("status-error");
+        return;
+      }
+    } else {
+      points.push({ x, y });
+    }
+    if (contourPlot) {
+      const value = zValues[index];
+      if (value === null || value === undefined || !Number.isFinite(value)) {
+        missingRows += 1;
+      } else {
+        scalarField.push({ x, y, value });
+      }
+    } else if (vectorPlot) {
+      const u = uValues[index];
+      const v = vValues[index];
+      if (
+        u === null || u === undefined || v === null || v === undefined ||
+        !Number.isFinite(u) || !Number.isFinite(v)
+      ) {
+        missingRows += 1;
+      } else {
+        vectorField.push({ x, y, u, v });
+      }
+    }
+  }
+  if (points.length === 0) {
+    importedDataStatus.textContent = "The selected columns have no matching numeric rows.";
+    importedDataStatus.classList.add("status-error");
+    return;
+  }
+
+  const stepWhere = importedStepWhere.value;
+  const requestedMarkers = importedShowPoints.checked;
+  if (![
+    "LINE",
+    "STEP",
+    "STEM",
+    "HISTOGRAM",
+    "BOX",
+    "VIOLIN",
+    "HEXBIN",
+    "CONTOURF",
+    "QUIVER",
+    "STREAM",
+    "POLAR",
+    "TERNARY",
+  ].includes(plotType)) {
+    importedDataStatus.textContent = "Choose a supported plot type.";
+    importedDataStatus.classList.add("status-error");
+    return;
+  }
+  if (statisticalPlot && points.length > MAX_STATISTICAL_SAMPLES) {
+    importedDataStatus.textContent =
+      `Statistical plots are limited to ${MAX_STATISTICAL_SAMPLES} samples.`;
+    importedDataStatus.classList.add("status-error");
+    return;
+  }
+  if (statisticalPlot) {
+    try {
+      if (contourPlot) {
+        buildContourfPlot(scalarField, { color: palette[0], width: 1.5 }, readImportedColorMap());
+      } else if (vectorPlot) {
+        const style = { color: palette[0], width: 1.5 };
+        if (plotType === "QUIVER") buildQuiverPlot(vectorField, style);
+        else buildStreamPlot(vectorField, style);
+      } else {
+        buildStatisticalPlot(
+          points,
+          plotType as "HISTOGRAM" | "BOX" | "VIOLIN" | "HEXBIN",
+          20,
+          0,
+          undefined,
+          readImportedColorMap(),
+        );
+      }
+    } catch (error) {
+      importedDataStatus.textContent = error instanceof Error
+        ? error.message
+        : "The statistical plot could not be calculated.";
+      importedDataStatus.classList.add("status-error");
+      return;
+    }
+  }
+  importedPlot = {
+    id: "imported-data",
+    latex: "",
+    color: palette[0],
+    visible: true,
+    tableSeries: [
+      {
+        xLabel: ternaryPlot ? "B fraction" : polarPlot ? "Cartesian X" : xName,
+        yLabel: ternaryPlot ? "C fraction" : polarPlot ? "Cartesian Y" : yName,
+        points,
+        color: palette[0],
+        visible: true,
+        showPoints: !statisticalPlot && requestedMarkers && points.length <= MAX_DATA_MARKERS,
+        showLines: !statisticalPlot && plotType !== "STEM",
+        pointStyle: readImportedPointStyle(),
+        pointSize: importedPointSize.valueAsNumber,
+        ...(statisticalPlot
+          ? {
+            statisticalType: plotType,
+            ...(contourPlot ? { scalarField, zLabel: zName } : {}),
+            ...(vectorPlot ? { vectorField } : {}),
+          }
+          : {
+            plotType: plotType === "STEP" || plotType === "STEM" ? plotType : "LINE",
+            ...(ternaryPlot ? { coordinateType: "TERNARY" as const } : {}),
+          }),
+        ...(plotType === "STEP" && (stepWhere === "POST" || stepWhere === "MID")
+          ? { stepWhere }
+          : {}),
+      },
+      ...(ternaryPlot ? createTernaryGrid() : []),
+    ],
+  };
+  if (ternaryPlot && !wasTernary) {
+    ternaryPreviousScales = {
+      x: figureScaleInputs.x.value,
+      y: figureScaleInputs.y.value,
+    };
+    figureScaleInputs.x.value = "linear";
+    figureScaleInputs.y.value = "linear";
+    updateFigureOptions();
+    plot.setViewportBounds({ xMin: -0.08, xMax: 1.08, yMin: -0.08, yMax: 0.94 });
+  } else if (!ternaryPlot && wasTernary) {
+    if (ternaryPreviousScales) {
+      figureScaleInputs.x.value = ternaryPreviousScales.x;
+      figureScaleInputs.y.value = ternaryPreviousScales.y;
+    }
+    ternaryPreviousScales = undefined;
+    updateFigureOptions();
+    plot.resetView();
+  }
+  updateImportedMarkerStyle();
+  if (!updatePlot()) {
+    importedDataStatus.textContent = status.textContent || "The imported plot could not be updated.";
+    importedDataStatus.classList.add("status-error");
+    return;
+  }
+  importedDataStatus.classList.remove("status-error");
+  let plotDescription = "";
+  if (plotType === "HISTOGRAM") {
+    plotDescription = " The histogram bins Y values; X values are ignored.";
+  } else if (plotType === "HEXBIN") {
+    plotDescription = " Hexbin color encodes X/Y point count.";
+  } else if (plotType === "BOX" || plotType === "VIOLIN") {
+    plotDescription = ` The ${plotType.toLowerCase()} summarizes Y values at the median X position.`;
+  } else if (plotType === "POLAR") {
+    plotDescription = " X is angle in radians and Y is a non-negative radius.";
+  } else if (plotType === "TERNARY") {
+    plotDescription = " X, Y, and C are normalized A, B, and C values in a ternary triangle.";
+  } else if (plotType === "CONTOURF") {
+    plotDescription = ` Z values are interpolated over the structured X/Y grid (${zName}).`;
+  } else if (plotType === "QUIVER" || plotType === "STREAM") {
+    plotDescription = ` The vector field uses ${uName} and ${vName} on a structured X/Y grid.`;
+  }
+  importedDataStatus.textContent =
+    `Plotted ${points.length} numeric pairs from ${importedTable.sourceName}.` +
+    plotDescription +
+    (missingRows > 0 ? ` Skipped ${missingRows} row(s) with missing values.` : "") +
+    (requestedMarkers && points.length > MAX_DATA_MARKERS
+      ? ` Point markers are hidden above ${MAX_DATA_MARKERS} samples.`
+      : "");
+  mobileView = "graph";
+  updateMobileView();
+}
+
+function readImportedPointStyle(): NonNullable<NativeTableColumn["pointStyle"]> {
+  switch (importedPointStyle.value) {
+    case "POINT":
+    case "OPEN":
+    case "CROSS":
+    case "SQUARE":
+    case "PLUS":
+    case "TRIANGLE":
+    case "DIAMOND":
+    case "STAR":
+      return importedPointStyle.value;
+    default:
+      throw new Error(`Unsupported imported marker style: ${importedPointStyle.value}.`);
+  }
+}
+
+function readImportedColorMap(): NonNullable<
+  NonNullable<PlotExpression["tableSeries"]>[number]["colorMap"]
+> {
+  switch (importedColorMap.value) {
+    case "viridis":
+    case "plasma":
+    case "cividis":
+      return importedColorMap.value;
+    default:
+      throw new Error(`Unsupported imported data colormap: ${importedColorMap.value}.`);
+  }
+}
+
+function updateImportedMarkerStyle(): void {
+  const pointSize = importedPointSize.valueAsNumber;
+  importedPointSizeOutput.value = `${pointSize} px`;
+  importedPointSizeOutput.textContent = importedPointSizeOutput.value;
+  const colorBy = importedColorBy.value;
+  if (colorBy !== "NONE" && colorBy !== "X" && colorBy !== "Y") {
+    throw new Error(`Unsupported imported color dimension: ${colorBy}.`);
+  }
+  const colorMap = readImportedColorMap();
+  const is3d = dimensionToggle.getAttribute("aria-pressed") === "true";
+  const unavailable = is3d || !dslPanel.hidden;
+  const series = importedPlot?.tableSeries?.[0];
+  const fieldColorbar = series?.statisticalType === "CONTOURF";
+  importedColorMap.disabled = unavailable || (colorBy === "NONE" && !fieldColorbar);
+  importedShowColorbar.disabled = unavailable || (colorBy === "NONE" && !fieldColorbar);
+  if (!series) return;
+  const showPoints = importedShowPoints.checked;
+  const pointStyle = readImportedPointStyle();
+  const statisticalPlot = series.statisticalType !== undefined;
+  const hexbinPlot = series.statisticalType === "HEXBIN";
+  series.showPoints =
+    !statisticalPlot && showPoints && series.points.length <= MAX_DATA_MARKERS;
+  series.pointStyle = pointStyle;
+  series.pointSize = pointSize;
+  series.colorBy = statisticalPlot || colorBy === "NONE" ? undefined : colorBy;
+  series.colorMap = colorMap;
+  series.showColorbar =
+    importedShowColorbar.checked &&
+    (hexbinPlot || fieldColorbar ||
+      (!statisticalPlot && colorBy !== "NONE" && series.showPoints));
+  syncFigureControls();
+  plot.setExpressionAppearance(expressionInputs());
+  importedDataStatus.classList.remove("status-error");
+  if (showPoints && series.points.length > MAX_DATA_MARKERS) {
+    importedDataStatus.textContent = `Markers and colorbar are hidden above ${MAX_DATA_MARKERS} samples.`;
+  } else {
+    const colorDescription = colorBy === "NONE" ? "" : `; colored by ${colorBy} with ${colorMap}`;
+    importedDataStatus.textContent =
+      `Updated imported data markers (${pointStyle.toLowerCase()}, ${pointSize} px${colorDescription}).`;
+  }
+}
+
+importDataButton.addEventListener("click", () => dataFileInput.click());
+dataFileInput.addEventListener("change", async () => {
+  const file = dataFileInput.files?.[0];
+  if (!file) return;
+  try {
+    if (file.size > IMPORT_LIMITS.fileBytes) {
+      throw new Error(`Data files must be no larger than ${IMPORT_LIMITS.fileBytes / 1024 / 1024} MB.`);
+    }
+    const lowerName = file.name.toLowerCase();
+    const bytes = await file.arrayBuffer();
+    if (lowerName.endsWith(".npy")) {
+      renderImportedData(parseNpy(bytes, file.name));
+    } else if (lowerName.endsWith(".csv")) {
+      const source = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      renderImportedData(parseCsv(source, file.name));
+    } else {
+      throw new Error("Choose a CSV or NumPy .npy file.");
+    }
+  } catch (error) {
+    importedDataPanel.hidden = false;
+    importedDataStatus.classList.add("status-error");
+    importedDataStatus.textContent =
+      error instanceof Error ? error.message : "The data file could not be imported.";
+  } finally {
+    dataFileInput.value = "";
+  }
+});
+importedPlotType.addEventListener("change", () => {
+  importedStepControl.hidden = importedPlotType.value !== "STEP";
+  thirdColumnControl.hidden = importedPlotType.value !== "TERNARY";
+  const fieldType = ["CONTOURF", "QUIVER", "STREAM"].includes(importedPlotType.value);
+  for (const control of fieldColumnControls) control.hidden = !fieldType;
+  syncFigureControls();
+});
+importedShowPoints.addEventListener("change", updateImportedMarkerStyle);
+importedPointStyle.addEventListener("change", updateImportedMarkerStyle);
+importedPointSize.addEventListener("input", updateImportedMarkerStyle);
+importedColorBy.addEventListener("change", updateImportedMarkerStyle);
+importedColorMap.addEventListener("change", updateImportedMarkerStyle);
+importedShowColorbar.addEventListener("change", updateImportedMarkerStyle);
+plotImportedDataButton.addEventListener("click", plotImportedData);
+removeImportedDataButton.addEventListener("click", () => {
+  importedTable = undefined;
+  importedPlot = undefined;
+  importedDataPanel.hidden = true;
+  importedDataStatus.textContent = "";
+  importedDataPreview.replaceChildren();
+  updatePlot();
+});
+
+function updateMobileView(): void {
+  const isMobile = mobileViewport.matches;
+  expressionsPanel.hidden = isMobile && mobileView === "graph";
+  graphPanel.hidden = isMobile && mobileView === "expressions";
+  for (const button of mobileViewButtons) {
+    button.setAttribute("aria-pressed", String(button.dataset.mobileView === mobileView));
+  }
+}
+
+for (const button of mobileViewButtons) {
+  button.addEventListener("click", () => {
+    const view = button.dataset.mobileView;
+    if (view === "graph" || view === "expressions") {
+      mobileView = view;
+      updateMobileView();
+    }
+  });
+}
+mobileViewport.addEventListener("change", updateMobileView);
+updateMobileView();
+
 function expressionInputs() {
-  return rows
+  const expressions = rows
     .filter((row) => row.field.value.trim().length > 0)
     .map((row) => ({
       id: row.id,
       latex: row.field.value,
       color: row.color,
       visible: row.visible,
+      lineWidth: row.lineWidth,
+      lineStyle: row.lineStyle,
+      showLabel: row.annotationText.trim().length > 0,
+      label: row.annotationText.trim(),
+      labelArrow: row.annotationArrow,
+      labelOffset: row.annotationOffset,
+      panelIndex: Number(row.panel.value) - 1,
     }));
+  return importedPlot ? [...expressions, importedPlot] : expressions;
 }
 
 let activeColorMenu: { menu: HTMLElement; trigger: HTMLButtonElement } | undefined;
@@ -475,6 +1636,39 @@ function addExpression(latex = "", shouldUpdatePlot = true): void {
           Hex
           <input class="expression-color-hex" type="text" value="${color}" maxlength="7" spellcheck="false" aria-label="Hex graph color">
         </label>
+        <label>
+          Line
+          <select class="expression-line-style" aria-label="Expression line style">
+            <option value="SOLID">Solid</option>
+            <option value="DASHED">Dashed</option>
+            <option value="DOTTED">Dotted</option>
+          </select>
+        </label>
+        <label>
+          Width
+          <span class="expression-line-width-control">
+            <input class="expression-line-width" type="range" min="0.5" max="8" step="0.5" value="2.5" aria-label="Expression line width">
+            <output class="expression-line-width-output">2.5 px</output>
+          </span>
+        </label>
+        <label class="expression-annotation-label">
+          Annotation
+          <input class="expression-annotation-text" type="text" maxlength="120" placeholder="Label this graph" aria-label="Expression annotation text">
+        </label>
+        <label class="expression-annotation-arrow-label">
+          Arrow to data
+          <input class="expression-annotation-arrow" type="checkbox" aria-label="Draw arrow to annotation point">
+        </label>
+        <div class="expression-annotation-offset">
+          <label>
+            Offset x
+            <input class="expression-annotation-offset-x" type="number" min="-200" max="200" step="1" value="12" required aria-label="Annotation horizontal offset in pixels">
+          </label>
+          <label>
+            Offset y
+            <input class="expression-annotation-offset-y" type="number" min="-200" max="200" step="1" value="-12" required aria-label="Annotation vertical offset in pixels">
+          </label>
+        </div>
       </div>
     </td>
     <td class="expression-cell">
@@ -483,6 +1677,15 @@ function addExpression(latex = "", shouldUpdatePlot = true): void {
         <span class="expression-error-mark" role="img" aria-label="" title="" hidden>!</span>
         <button class="remove-expression" type="button" aria-label="Remove expression">×</button>
       </div>
+      <label class="expression-panel-control">
+        Panel
+        <select class="expression-panel-select" aria-label="Expression panel">
+          <option value="1">1</option>
+          <option value="2">2</option>
+          <option value="3">3</option>
+          <option value="4">4</option>
+        </select>
+      </label>
       <div class="expression-error" aria-live="polite"></div>
       <div class="expression-sliders"></div>
       <div class="variable-shortcuts" role="group" aria-label="Insert graph variable">
@@ -492,11 +1695,19 @@ function addExpression(latex = "", shouldUpdatePlot = true): void {
     </td>
   `;
   const field = root.querySelector("math-field") as MathField | null;
+  const panel = root.querySelector<HTMLSelectElement>(".expression-panel-select");
   const remove = root.querySelector<HTMLButtonElement>(".remove-expression");
   const colorTrigger = root.querySelector<HTMLButtonElement>(".expression-color-trigger");
   const colorMenu = root.querySelector<HTMLElement>(".expression-color-menu");
   const colorPicker = root.querySelector<HTMLInputElement>(".expression-color-picker");
   const colorHex = root.querySelector<HTMLInputElement>(".expression-color-hex");
+  const lineStyleInput = root.querySelector<HTMLSelectElement>(".expression-line-style");
+  const lineWidthInput = root.querySelector<HTMLInputElement>(".expression-line-width");
+  const lineWidthOutput = root.querySelector<HTMLOutputElement>(".expression-line-width-output");
+  const annotationTextInput = root.querySelector<HTMLInputElement>(".expression-annotation-text");
+  const annotationArrowInput = root.querySelector<HTMLInputElement>(".expression-annotation-arrow");
+  const annotationOffsetXInput = root.querySelector<HTMLInputElement>(".expression-annotation-offset-x");
+  const annotationOffsetYInput = root.querySelector<HTMLInputElement>(".expression-annotation-offset-y");
   const visibilityAction = root.querySelector<HTMLButtonElement>(".expression-visibility-action");
   const insertX = root.querySelector<HTMLButtonElement>('[data-variable="x"]');
   const insertY = root.querySelector<HTMLButtonElement>('[data-variable="y"]');
@@ -506,11 +1717,19 @@ function addExpression(latex = "", shouldUpdatePlot = true): void {
   const index = root.querySelector<HTMLElement>(".expression-index");
   if (
     !field ||
+    !panel ||
     !remove ||
     !colorTrigger ||
     !colorMenu ||
     !colorPicker ||
     !colorHex ||
+    !lineStyleInput ||
+    !lineWidthInput ||
+    !lineWidthOutput ||
+    !annotationTextInput ||
+    !annotationArrowInput ||
+    !annotationOffsetXInput ||
+    !annotationOffsetYInput ||
     !visibilityAction ||
     !insertX ||
     !insertY ||
@@ -522,6 +1741,17 @@ function addExpression(latex = "", shouldUpdatePlot = true): void {
     throw new Error("Expression row could not be created.");
   }
 
+  const readLineStyle = (): NonNullable<PlotExpression["lineStyle"]> => {
+    switch (lineStyleInput.value) {
+      case "SOLID":
+      case "DASHED":
+      case "DOTTED":
+        return lineStyleInput.value;
+      default:
+        throw new Error(`Unsupported expression line style: ${lineStyleInput.value}.`);
+    }
+  };
+
   field.value = latex;
   field.setAttribute("aria-label", `Expression ${rows.length + 1}`);
   remove.setAttribute("aria-label", `Remove expression ${rows.length + 1}`);
@@ -530,6 +1760,15 @@ function addExpression(latex = "", shouldUpdatePlot = true): void {
     id,
     color,
     visible: true,
+    lineWidth: Number(lineWidthInput.value),
+    lineStyle: readLineStyle(),
+    annotationText: "",
+    annotationArrow: false,
+    annotationOffset: {
+      x: annotationOffsetXInput.valueAsNumber,
+      y: annotationOffsetYInput.valueAsNumber,
+    },
+    panel,
     root,
     field,
     sliders,
@@ -547,6 +1786,35 @@ function addExpression(latex = "", shouldUpdatePlot = true): void {
   expressionList.append(root);
   colorPicker.value = color;
   root.style.setProperty("--curve-color", color);
+  const updateStyle = () => {
+    row.lineStyle = readLineStyle();
+    row.lineWidth = lineWidthInput.valueAsNumber;
+    lineWidthOutput.value = `${row.lineWidth} px`;
+    lineWidthOutput.textContent = lineWidthOutput.value;
+    plot.setExpressionAppearance(expressionInputs());
+  };
+  const updateAnnotation = () => {
+    const validOffsetX = annotationOffsetXInput.checkValidity();
+    const validOffsetY = annotationOffsetYInput.checkValidity();
+    if (!validOffsetX || !validOffsetY) {
+      annotationOffsetXInput.setAttribute("aria-invalid", String(!validOffsetX));
+      annotationOffsetYInput.setAttribute("aria-invalid", String(!validOffsetY));
+      status.textContent = "Annotation offsets must be between -200 and 200 pixels.";
+      status.classList.add("status-error");
+      return;
+    }
+    annotationOffsetXInput.removeAttribute("aria-invalid");
+    annotationOffsetYInput.removeAttribute("aria-invalid");
+    row.annotationText = annotationTextInput.value;
+    row.annotationArrow = annotationArrowInput.checked;
+    row.annotationOffset = {
+      x: annotationOffsetXInput.valueAsNumber,
+      y: annotationOffsetYInput.valueAsNumber,
+    };
+    status.textContent = "";
+    status.classList.remove("status-error");
+    plot.setExpressionAppearance(expressionInputs());
+  };
   const renderColorControls = () => {
     colorHex.value = row.color;
     colorPicker.value = row.color;
@@ -590,6 +1858,7 @@ function addExpression(latex = "", shouldUpdatePlot = true): void {
     }
     updatePlot();
   });
+  panel.addEventListener("change", updatePlot);
   for (const [button, variable] of [
     [insertX, "x"],
     [insertY, "y"],
@@ -638,25 +1907,41 @@ function addExpression(latex = "", shouldUpdatePlot = true): void {
   colorHex.addEventListener("change", () => {
     renderColorControls();
   });
+  lineStyleInput.addEventListener("change", updateStyle);
+  lineWidthInput.addEventListener("input", updateStyle);
+  annotationTextInput.addEventListener("input", updateAnnotation);
+  annotationArrowInput.addEventListener("change", updateAnnotation);
+  annotationOffsetXInput.addEventListener("change", updateAnnotation);
+  annotationOffsetYInput.addEventListener("change", updateAnnotation);
+  syncFigureControls();
   if (shouldUpdatePlot) updatePlot();
 }
 
-function showDslEditor(show: boolean): void {
+function showDslEditor(
+  show: boolean,
+  dslOptions?: { sliderValues?: Record<string, number>; applyBounds?: boolean },
+): void {
   dslPanel.hidden = !show;
   expressionTable.hidden = show;
+  importDataButton.disabled = show;
+  importedDataPanel.hidden = show || !importedTable;
+  syncFigureControls();
   dslToggle.setAttribute("aria-checked", String(show));
   dslToggleState.textContent = show ? "On" : "Off";
   if (show) {
     dslDiagnostics.textContent = "";
     renderDslContent(undefined);
     renderDslSliders(undefined);
-    plot.setDsl(dslSource.value);
+    plot.setDsl(dslSource.value, dslOptions);
     status.textContent = "Compiling…";
     status.classList.remove("status-error");
   } else {
     dslDiagnostics.textContent = "";
+    updateFigureOptions();
+    syncFigureControls();
     updatePlot();
   }
+  updateAnimationControls();
 }
 
 dslToggle.addEventListener("click", () => showDslEditor(dslPanel.hasAttribute("hidden")));
@@ -669,15 +1954,436 @@ dslCompileButton.addEventListener("click", () => {
 app.querySelector<HTMLButtonElement>('[data-zoom="in"]')?.addEventListener("click", () => plot.zoom(0.8));
 app.querySelector<HTMLButtonElement>('[data-zoom="out"]')?.addEventListener("click", () => plot.zoom(1.25));
 app.querySelector<HTMLButtonElement>("[data-reset]")?.addEventListener("click", () => plot.resetView());
+
+function graphSpecColumnValue(select: HTMLSelectElement): string {
+  if (select.value === "__row_index__") return select.value;
+  return select.value.startsWith("column:") ? select.value.slice("column:".length) : "";
+}
+
+function selectGraphSpecColumn(select: HTMLSelectElement, name: string): void {
+  select.value = name === "__row_index__" ? name : `column:${name}`;
+}
+
+function currentGraphSpec(): GraphSpec {
+  const dimension = plot.get3DState();
+  const [layoutRows, layoutColumns] = figureLayoutInput.value.split("x").map(Number);
+  const mode = dslPanel.hidden ? "expressions" : "dsl";
+  const expressions = mode === "expressions"
+    ? rows
+      .filter((row) => row.field.value.trim().length > 0)
+      .map((row) => ({
+        latex: row.field.value,
+        color: row.color,
+        visible: row.visible,
+        lineWidth: row.lineWidth,
+        lineStyle: row.lineStyle,
+        annotationText: row.annotationText,
+        annotationArrow: row.annotationArrow,
+        annotationOffset: { ...row.annotationOffset },
+        panelIndex: Number(row.panel.value) - 1,
+        sliderValues: Object.fromEntries(
+          [...row.sliderControls].map(([name, control]) => [name, control.input.valueAsNumber]),
+        ),
+      }))
+    : [];
+  const seriesColorBy = importedPlot?.tableSeries?.[0]?.colorBy;
+  const importedColorByValue: "NONE" | "X" | "Y" = seriesColorBy === "X"
+    ? "X"
+    : seriesColorBy === "Y"
+    ? "Y"
+    : "NONE";
+  const importedData = mode === "expressions" &&
+      !dimension.is3d &&
+      importedTable &&
+      importedPlot?.tableSeries?.[0]
+    ? {
+      table: importedTable,
+      xColumn: graphSpecColumnValue(xDataColumn),
+      yColumn: graphSpecColumnValue(yDataColumn),
+      thirdColumn: graphSpecColumnValue(thirdDataColumn),
+      zColumn: graphSpecColumnValue(zDataColumn),
+      uColumn: graphSpecColumnValue(uDataColumn),
+      vColumn: graphSpecColumnValue(vDataColumn),
+      plotType: importedPlotType.value as ImportedPlotType,
+      stepWhere: importedStepWhere.value as "PRE" | "POST" | "MID",
+      showPoints: importedShowPoints.checked,
+      pointStyle: readImportedPointStyle(),
+      pointSize: importedPointSize.valueAsNumber,
+      colorBy: importedColorByValue,
+      colorMap: readImportedColorMap(),
+      showColorbar: importedPlot.tableSeries[0].showColorbar ?? false,
+    }
+    : undefined;
+  return {
+    version: 1,
+    mode,
+    expressions,
+    ...(mode === "dsl"
+      ? {
+        dsl: {
+          source: dslSource.value,
+          sliderValues: Object.fromEntries(
+            [...dslSliderControls].map(([name, control]) => [name, control.input.valueAsNumber]),
+          ),
+        },
+      }
+      : {}),
+    ...(importedData ? { importedData } : {}),
+    figure: {
+      layout: mode === "dsl"
+        ? { rows: 1, columns: 1 }
+        : { rows: layoutRows, columns: layoutColumns },
+      axisScales: {
+        x: mode === "dsl" ? "linear" : parseAxisScale(figureScaleInputs.x.value),
+        y: mode === "dsl" ? "linear" : parseAxisScale(figureScaleInputs.y.value),
+      },
+      size: {
+        widthMm: figureSizeInputs.width.valueAsNumber,
+        heightMm: figureSizeInputs.height.valueAsNumber,
+      },
+      theme: readFigureTheme(),
+      appearance: {
+        showGrid: figureGridInput.checked,
+        showAxes: figureAxesInput.checked,
+        showFrame: figureFrameInput.checked,
+        tickDirection: readFigureTickDirection(),
+        showLegend: figureLegendInput.checked,
+      },
+      viewport: plot.getViewportBounds(),
+      is3d: dimension.is3d,
+      plane: dimension.plane,
+      axes3d: dimension.axes,
+      ...(dimension.camera ? { camera: dimension.camera } : {}),
+    },
+  };
+}
+
+function downloadGraphSpec(serialized: string): void {
+  const url = URL.createObjectURL(
+    new Blob([serialized], { type: "application/json;charset=utf-8" }),
+  );
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "graph-spec.json";
+  link.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 0);
+}
+
+function resetExpressionRows(): void {
+  rows.splice(0, rows.length);
+  expressionList.replaceChildren();
+  nextId = 1;
+}
+
+function applyExpressionSpec(expression: GraphSpec["expressions"][number], row: ExpressionRow): void {
+  row.color = expression.color;
+  row.visible = expression.visible;
+  row.lineWidth = expression.lineWidth;
+  row.lineStyle = expression.lineStyle;
+  row.annotationText = expression.annotationText;
+  row.annotationArrow = expression.annotationArrow;
+  row.annotationOffset = { ...expression.annotationOffset };
+  row.panel.value = String(expression.panelIndex + 1);
+  row.root.style.setProperty("--curve-color", row.color);
+  row.colorPicker.value = row.color;
+  row.colorHex.value = row.color;
+  row.colorTrigger.dataset.hidden = String(!row.visible);
+  row.colorTrigger.setAttribute(
+    "aria-label",
+    `Expression ${rows.indexOf(row) + 1} color and visibility, ${row.visible ? "visible" : "hidden"}`,
+  );
+  row.visibilityAction.textContent = row.visible ? "Hide graph" : "Show graph";
+  const lineStyle = requiredElement<HTMLSelectElement>(row.root, ".expression-line-style");
+  const lineWidth = requiredElement<HTMLInputElement>(row.root, ".expression-line-width");
+  const lineWidthOutput = requiredElement<HTMLOutputElement>(
+    row.root,
+    ".expression-line-width-output",
+  );
+  lineStyle.value = row.lineStyle;
+  lineWidth.value = String(row.lineWidth);
+  lineWidthOutput.value = `${row.lineWidth} px`;
+  lineWidthOutput.textContent = lineWidthOutput.value;
+  requiredElement<HTMLInputElement>(row.root, ".expression-annotation-text").value =
+    row.annotationText;
+  requiredElement<HTMLInputElement>(row.root, ".expression-annotation-arrow").checked =
+    row.annotationArrow;
+  requiredElement<HTMLInputElement>(row.root, ".expression-annotation-offset-x").value =
+    String(row.annotationOffset.x);
+  requiredElement<HTMLInputElement>(row.root, ".expression-annotation-offset-y").value =
+    String(row.annotationOffset.y);
+}
+
+function applyImportedDataSpec(data: NonNullable<GraphSpec["importedData"]>): void {
+  renderImportedData(data.table);
+  selectGraphSpecColumn(xDataColumn, data.xColumn);
+  selectGraphSpecColumn(yDataColumn, data.yColumn);
+  selectGraphSpecColumn(thirdDataColumn, data.thirdColumn);
+  selectGraphSpecColumn(zDataColumn, data.zColumn);
+  selectGraphSpecColumn(uDataColumn, data.uColumn);
+  selectGraphSpecColumn(vDataColumn, data.vColumn);
+  importedPlotType.value = data.plotType;
+  importedStepWhere.value = data.stepWhere;
+  importedShowPoints.checked = data.showPoints;
+  importedPointStyle.value = data.pointStyle;
+  importedPointSize.value = String(data.pointSize);
+  importedColorBy.value = data.colorBy;
+  importedColorMap.value = data.colorMap;
+  importedShowColorbar.checked = data.showColorbar;
+  importedPlotType.dispatchEvent(new Event("change"));
+  plotImportedData();
+  if (!importedPlot || importedDataStatus.classList.contains("status-error")) {
+    throw new Error(importedDataStatus.textContent || "The imported plot could not be restored.");
+  }
+}
+
+async function applyGraphSpec(spec: GraphSpec): Promise<void> {
+  const sliderValues: Record<string, number> = {};
+  for (const expression of spec.expressions) {
+    for (const [name, value] of Object.entries(expression.sliderValues)) {
+      if (sliderValues[name] !== undefined && sliderValues[name] !== value) {
+        throw new Error(`The graph has conflicting saved values for slider "${name}".`);
+      }
+      sliderValues[name] = value;
+    }
+  }
+  if (spec.mode === "expressions" && !(await ensureMathLive())) {
+    throw new Error("MathLive could not load, so the graph specification was not applied.");
+  }
+  importedTable = undefined;
+  importedPlot = undefined;
+  importedDataPanel.hidden = true;
+  resetExpressionRows();
+  dslSource.value = spec.dsl?.source ?? "";
+
+  figureLayoutInput.value = `${spec.figure.layout.rows}x${spec.figure.layout.columns}`;
+  figureScaleInputs.x.value = spec.figure.axisScales.x;
+  figureScaleInputs.y.value = spec.figure.axisScales.y;
+  figureThemeInput.value = spec.figure.theme;
+  figureSizeInputs.width.value = String(spec.figure.size.widthMm);
+  figureSizeInputs.height.value = String(spec.figure.size.heightMm);
+  figureGridInput.checked = spec.figure.appearance.showGrid;
+  figureAxesInput.checked = spec.figure.appearance.showAxes;
+  figureFrameInput.checked = spec.figure.appearance.showFrame;
+  figureTickInput.value = spec.figure.appearance.tickDirection;
+  figureLegendInput.checked = spec.figure.appearance.showLegend;
+  planeSelect.value = spec.figure.plane;
+  selectedPlane = spec.figure.plane;
+  axisScaleInputs.x.checked = spec.figure.axes3d.xLogScale;
+  axisScaleInputs.y.checked = spec.figure.axes3d.yLogScale;
+  axisScaleInputs.z.checked = spec.figure.axes3d.zLogScale;
+  updateFigureOptions();
+  updateAxisAppearance();
+  plot.setFigureTheme(spec.figure.theme);
+  if (!updateFigureSize()) throw new Error("The graph figure size is invalid.");
+  plot.set3DOptions(spec.figure.plane, spec.figure.axes3d);
+  setDimensionMode(spec.figure.is3d);
+
+  if (spec.mode === "dsl") {
+    showDslEditor(true, {
+      sliderValues: spec.dsl?.sliderValues,
+      applyBounds: false,
+    });
+  } else {
+    showDslEditor(false);
+    for (const expression of spec.expressions) {
+      addExpression(expression.latex, false);
+      applyExpressionSpec(expression, rows[rows.length - 1]);
+    }
+    addExpression("", false);
+    plot.setExpressionSliderValues(sliderValues);
+    if (spec.importedData) applyImportedDataSpec(spec.importedData);
+    else updatePlot();
+  }
+  plot.setViewportBounds(spec.figure.viewport);
+  plot.setCameraState(spec.figure.camera);
+  status.textContent = "Graph specification loaded.";
+  status.classList.remove("status-error");
+}
+
+graphSpecExportButton.addEventListener("click", () => {
+  try {
+    downloadGraphSpec(serializeGraphSpec(currentGraphSpec()));
+    status.textContent = "Graph specification saved.";
+    status.classList.remove("status-error");
+  } catch (error) {
+    status.textContent = error instanceof Error
+      ? error.message
+      : "The graph specification could not be saved.";
+    status.classList.add("status-error");
+  }
+});
+graphSpecImportButton.addEventListener("click", () => graphSpecFileInput.click());
+graphSpecFileInput.addEventListener("change", async () => {
+  const file = graphSpecFileInput.files?.[0];
+  if (!file) return;
+  try {
+    if (file.size > MAX_GRAPH_SPEC_BYTES) {
+      throw new Error(
+        `Graph specifications are limited to ${MAX_GRAPH_SPEC_BYTES / 1024 / 1024} MB.`,
+      );
+    }
+    await applyGraphSpec(parseGraphSpec(await file.text()));
+  } catch (error) {
+    status.textContent = error instanceof Error
+      ? error.message
+      : "The graph specification could not be loaded.";
+    status.classList.add("status-error");
+  } finally {
+    graphSpecFileInput.value = "";
+  }
+});
+
+async function exportGraph(format: "svg" | "pdf"): Promise<void> {
+  if (!updateFigureSize()) return;
+  const buttons = [svgExportButton, pdfExportButton];
+  if (buttons.some((button) => button.disabled)) return;
+  buttons.forEach((button) => { button.disabled = true; });
+  try {
+    const { figure, svg } = plot.exportFigure();
+    const dimensions = `${figure.size.widthMm} × ${figure.size.heightMm} mm`;
+    const exporter = await import("./export");
+    if (format === "svg") {
+      exporter.downloadSvg(svg);
+      status.textContent = `SVG exported at ${dimensions}.`;
+    } else {
+      await exporter.downloadPdf(svg, figure);
+      status.textContent = `Vector PDF exported at ${dimensions}.`;
+    }
+    status.classList.remove("status-error");
+  } catch (error) {
+    status.textContent = error instanceof Error ? error.message : "The graph could not be exported.";
+    status.classList.add("status-error");
+  } finally {
+    const is3d = dimensionToggle.getAttribute("aria-pressed") === "true";
+    buttons.forEach((button) => { button.disabled = is3d; });
+  }
+}
+
+function openAnimationDialog(): void {
+  updateAnimationControls();
+  animationStatus.textContent = "";
+  if (animationChoices.length === 0 || animationOpenButton.disabled) return;
+  animationDialog.showModal();
+}
+
+async function exportSliderGif(): Promise<void> {
+  const choice = animationChoices[Number(animationSliderInput.value)];
+  if (!choice) {
+    animationStatus.textContent = "Choose an available slider.";
+    return;
+  }
+  if (!animationFramesInput.reportValidity() || !animationDelayInput.reportValidity()) return;
+
+  const input = choice.control.input;
+  const previousValue = input.value;
+  let failure: unknown;
+  isGifExporting = true;
+  animationStartButton.disabled = true;
+  animationCloseButton.disabled = true;
+  animationSliderInput.disabled = true;
+  animationFramesInput.disabled = true;
+  animationDelayInput.disabled = true;
+
+  try {
+    const { BoundedGifEncoder, buildSliderFrameValues } = await import("./animation");
+    const values = buildSliderFrameValues(
+      choice.control.min,
+      choice.control.max,
+      animationFramesInput.valueAsNumber,
+      choice.control.step,
+    );
+    const encoder = new BoundedGifEncoder(animationDelayInput.valueAsNumber);
+    for (const [index, value] of values.entries()) {
+      input.value = String(value);
+      const frameValue = input.valueAsNumber;
+      await plot.renderSliderFrame(choice.mode, choice.name, frameValue);
+      input.value = String(frameValue);
+      choice.control.output.textContent = input.value;
+      const frame = await plot.captureAnimationFrame();
+      encoder.addFrame(frame.data, frame.width, frame.height);
+      animationStatus.textContent = `Rendering frame ${index + 1} of ${values.length}…`;
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+    }
+
+    const bytes = encoder.finish();
+    const buffer = new ArrayBuffer(bytes.length);
+    new Uint8Array(buffer).set(bytes);
+    const url = URL.createObjectURL(new Blob([buffer], { type: "image/gif" }));
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = "graph-animation.gif";
+    anchor.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 0);
+  } catch (error) {
+    failure = error;
+  } finally {
+    input.value = previousValue;
+    try {
+      await plot.renderSliderFrame(choice.mode, choice.name, input.valueAsNumber);
+    } catch (error) {
+      failure ??= error;
+    }
+    input.value = previousValue;
+    choice.control.output.textContent = previousValue;
+    isGifExporting = false;
+    animationStartButton.disabled = false;
+    animationCloseButton.disabled = false;
+    animationSliderInput.disabled = false;
+    animationFramesInput.disabled = false;
+    animationDelayInput.disabled = false;
+    updateAnimationControls();
+  }
+
+  if (failure) {
+    animationStatus.textContent = failure instanceof Error
+      ? failure.message
+      : "The GIF could not be exported.";
+    status.textContent = animationStatus.textContent;
+    status.classList.add("status-error");
+    return;
+  }
+  animationDialog.close();
+  animationStatus.textContent = "GIF exported. The slider was restored.";
+  status.textContent = "GIF exported; the slider value was restored.";
+  status.classList.remove("status-error");
+}
+
+svgExportButton.addEventListener("click", () => { void exportGraph("svg"); });
+pdfExportButton.addEventListener("click", () => { void exportGraph("pdf"); });
+animationOpenButton.addEventListener("click", openAnimationDialog);
+animationStartButton.addEventListener("click", () => { void exportSliderGif(); });
+animationCloseButton.addEventListener("click", () => animationDialog.close());
+animationDialog.addEventListener("cancel", (event) => {
+  if (isGifExporting) event.preventDefault();
+});
+figureSizeInputs.width.addEventListener("change", () => { updateFigureSize(); });
+figureSizeInputs.height.addEventListener("change", () => { updateFigureSize(); });
 dimensionToggle.addEventListener("click", () => {
-  const is3d = dimensionToggle.getAttribute("aria-pressed") !== "true";
+  setDimensionMode(dimensionToggle.getAttribute("aria-pressed") !== "true");
+});
+
+function setDimensionMode(is3d: boolean): void {
+  if ((dimensionToggle.getAttribute("aria-pressed") === "true") === is3d) return;
   dimensionToggle.setAttribute("aria-pressed", String(is3d));
   dimensionToggle.textContent = is3d ? "2D" : "3D";
   dimensionToggle.setAttribute("aria-label", is3d ? "Switch to 2D view" : "Switch to 3D view");
   planeControl.hidden = !is3d;
   axisScaleControls.hidden = !is3d;
+  syncFigureControls(is3d);
+  svgExportButton.disabled = is3d;
+  pdfExportButton.disabled = is3d;
+  for (const button of [svgExportButton, pdfExportButton]) {
+    button.title = is3d ? "SVG and PDF export are currently available only in 2D mode." : "";
+  }
+  updateAnimationControls();
+  if (importedPlot?.tableSeries?.some((series) => series.statisticalType)) {
+    importedDataStatus.textContent = is3d
+      ? "Statistical and field plots are available only in 2D mode."
+      : "Imported statistical or field plot restored in 2D mode.";
+    importedDataStatus.classList.remove("status-error");
+  }
   plot.set3DMode(is3d);
-});
+}
 const update3DOptions = () => {
   selectedPlane = planeSelect.value as typeof selectedPlane;
   plot.set3DOptions(selectedPlane, {
@@ -689,6 +2395,72 @@ const update3DOptions = () => {
 planeSelect.addEventListener("change", update3DOptions);
 for (const input of Object.values(axisScaleInputs)) {
   input.addEventListener("change", update3DOptions);
+}
+figureLayoutInput.addEventListener("change", () => {
+  updateFigureOptions();
+  plot.setExpressionAppearance(expressionInputs());
+});
+figureThemeInput.addEventListener("change", () => {
+  try {
+    plot.setFigureTheme(readFigureTheme());
+  } catch (error) {
+    reportStyleError(error);
+  }
+});
+for (const input of [figureGridInput, figureAxesInput]) {
+  input.addEventListener("change", updateAxisAppearance);
+}
+for (const input of [figureFrameInput, figureTickInput, figureLegendInput]) {
+  input.addEventListener("change", updateAxisAppearance);
+}
+figureStylePresetInput.addEventListener("change", () => {
+  const preset = savedFigureStyles.find(
+    (style) => style.name === figureStylePresetInput.value,
+  );
+  if (!preset) return;
+  figureThemeInput.value = preset.theme;
+  figureGridInput.checked = preset.showGrid;
+  figureAxesInput.checked = preset.showAxes;
+  figureFrameInput.checked = preset.showFrame;
+  figureTickInput.value = preset.tickDirection;
+  figureLegendInput.checked = preset.showLegend;
+  plot.setFigureTheme(preset.theme);
+  updateAxisAppearance();
+  status.textContent = `Applied figure style “${preset.name}”.`;
+  status.classList.remove("status-error");
+});
+saveFigureStyleButton.addEventListener("click", () => {
+  try {
+    const name = figureStyleNameInput.value;
+    const updatesExisting = savedFigureStyles.some(
+      (preset) => preset.name.toLocaleLowerCase() === name.trim().toLocaleLowerCase(),
+    );
+    savedFigureStyles = saveFigureStylePreset(
+      name,
+      currentFigureStyle(),
+      window.localStorage,
+    );
+    renderSavedFigureStyles(name.trim());
+    status.textContent = `${updatesExisting ? "Updated" : "Saved"} figure style “${name.trim()}”.`;
+    status.classList.remove("status-error");
+  } catch (error) {
+    reportStyleError(error);
+  }
+});
+clearFigureStylesButton.addEventListener("click", () => {
+  try {
+    clearFigureStylePresets(window.localStorage);
+    savedFigureStyles = [];
+    renderSavedFigureStyles();
+    status.textContent = "Saved figure styles cleared.";
+    status.classList.remove("status-error");
+  } catch (error) {
+    reportStyleError(error);
+  }
+});
+loadSavedFigureStyles();
+for (const input of Object.values(figureScaleInputs)) {
+  input.addEventListener("change", updateFigureOptions);
 }
 
 let sidebarWidth = 390;
@@ -741,3 +2513,9 @@ resizeSidebar(sidebarWidth);
 
 addExpression("\\sin(x)");
 addExpression("", false);
+updateFigureOptions();
+requestAnimationFrame(() => {
+  requestAnimationFrame(() => {
+    void ensureMathLive();
+  });
+});
