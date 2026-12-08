@@ -50,6 +50,8 @@ export type WasmEngine = {
     yLogScale: number,
     outputPointer: number,
     sampleCount: number,
+    ansPointer: number,
+    ansLength: number,
   ) => number;
 };
 
@@ -91,6 +93,17 @@ export type DesmosDslCompileResult =
   | { ok: true; output: GraphDocument; diagnostics: DslDiagnostic[] }
   | { ok: false; diagnostics: DslDiagnostic[] };
 
+export type DslSourceDocument = {
+  expressions: unknown[];
+  options?: unknown;
+  settings?: unknown;
+  bounds?: unknown;
+};
+
+export type DslSourceCompileResult =
+  | { ok: true; output: DslSourceDocument; diagnostics: DslDiagnostic[] }
+  | { ok: false; diagnostics: DslDiagnostic[] };
+
 export type NativeGraphSettings = {
   xAxisArrowMode?: "NONE" | "POSITIVE" | "BOTH";
   yAxisArrowMode?: "NONE" | "POSITIVE" | "BOTH";
@@ -125,6 +138,8 @@ export type NativeTableSeries = {
   xLabel: string;
   yLabel: string;
   points: Array<{ x: number; y: number }>;
+  categoryLabels?: string[];
+  fillSamples?: Array<{ x: number | null; y1: number | null; y2: number | null }>;
   scalarField?: Array<{ x: number; y: number; value: number }>;
   vectorField?: Array<{ x: number; y: number; u: number; v: number }>;
   zLabel?: string;
@@ -139,21 +154,45 @@ export type NativeTableSeries = {
   pointSize?: number;
   pointOpacity?: number;
   colorBy?: "X" | "Y";
-  colorMap?: "viridis" | "plasma" | "cividis";
+  colorMap?: "viridis" | "plasma" | "cividis" | "inferno" | "magma" | "turbo" | "hot" | "cool" | "spring" | "summer" | "autumn" | "winter" | "gray" | "bone" | "copper" | "jet" | "rainbow" | "gnuplot" | "gnuplot2" | "cubehelix" | "twilight" | "twilight_shifted";
   showColorbar?: boolean;
+  histogram?: {
+    cumulative: boolean;
+    density: boolean;
+    weights?: number[];
+    comparisonValues?: number[];
+    comparisonWeights?: number[];
+    comparisonLabel?: string;
+  };
+  confidenceLevel?: 0.9 | 0.95 | 0.99;
   xErrors?: number[];
   yErrors?: number[];
   plotType?: "LINE" | "STEP" | "STEM";
   stepWhere?: "PRE" | "POST" | "MID";
   statisticalType?:
+    | "BAR"
+    | "GROUPED_BAR"
+    | "STACKED_BAR"
+    | "PIE"
+    | "DONUT"
+    | "FILL_BETWEEN"
     | "HISTOGRAM"
     | "BOX"
     | "VIOLIN"
     | "HEXBIN"
+    | "HEATMAP"
+    | "PCOLORMESH"
+    | "TRICONTOURF"
+    | "SPECTROGRAM"
     | "CONTOURF"
+    | "CONTOUR"
     | "QUIVER"
-    | "STREAM";
-  coordinateType?: "TERNARY";
+    | "STREAM"
+    | "ERROR_BAND"
+    | "CONFIDENCE_ELLIPSE"
+    | "STACKPLOT"
+    | "EVENTPLOT";
+  coordinateType?: "TERNARY" | "POLAR";
 };
 
 export type NativeGraphDocument = {
@@ -243,6 +282,31 @@ export type NativeDslSampleResult =
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isHistogramSettings(value: unknown, pointCount: number): boolean {
+  if (!isRecord(value)) return false;
+  const validWeights = (weights: unknown, expectedCount: number) =>
+    Array.isArray(weights) &&
+    weights.length === expectedCount &&
+    weights.every((weight) =>
+      typeof weight === "number" && Number.isFinite(weight) && weight >= 0
+    );
+  const comparisonValues = value.comparisonValues;
+  return typeof value.cumulative === "boolean" &&
+    typeof value.density === "boolean" &&
+    (value.weights === undefined || validWeights(value.weights, pointCount)) &&
+    (value.comparisonLabel === undefined ||
+      (typeof value.comparisonLabel === "string" && value.comparisonLabel.length <= 128)) &&
+    (comparisonValues === undefined ||
+      (Array.isArray(comparisonValues) &&
+        comparisonValues.length <= 100_000 &&
+        comparisonValues.every((sample) =>
+          typeof sample === "number" && Number.isFinite(sample)
+        ))) &&
+    (value.comparisonWeights === undefined ||
+      (Array.isArray(comparisonValues) &&
+        validWeights(value.comparisonWeights, comparisonValues.length)));
 }
 
 function isGraphBounds(value: unknown): value is NonNullable<GraphDocument["bounds"]> {
@@ -349,6 +413,21 @@ function isNativeTableSeries(value: unknown): value is NativeTableSeries {
     typeof value.xLabel === "string" &&
     typeof value.yLabel === "string" &&
     Array.isArray(value.points) &&
+    (value.categoryLabels === undefined ||
+      (Array.isArray(value.categoryLabels) &&
+        value.categoryLabels.length <= 10_000 &&
+        value.categoryLabels.every((label) =>
+          typeof label === "string" && label.length <= 256
+        ))) &&
+    (value.fillSamples === undefined ||
+      (Array.isArray(value.fillSamples) &&
+        value.fillSamples.length <= 100_000 &&
+        value.fillSamples.every((sample) =>
+          isRecord(sample) &&
+          (sample.x === null || (typeof sample.x === "number" && Number.isFinite(sample.x))) &&
+          (sample.y1 === null || (typeof sample.y1 === "number" && Number.isFinite(sample.y1))) &&
+          (sample.y2 === null || (typeof sample.y2 === "number" && Number.isFinite(sample.y2)))
+        ))) &&
     value.points.every(
       (point) =>
         isRecord(point) &&
@@ -424,19 +503,39 @@ function isNativeTableSeries(value: unknown): value is NativeTableSeries {
         value.yErrors.every((error) =>
           typeof error === "number" && Number.isFinite(error) && error >= 0,
         ))) &&
+    (value.histogram === undefined ||
+      isHistogramSettings(value.histogram, value.points.length)) &&
+    (value.confidenceLevel === undefined ||
+      value.confidenceLevel === 0.9 ||
+      value.confidenceLevel === 0.95 ||
+      value.confidenceLevel === 0.99) &&
     (value.plotType === undefined ||
       (typeof value.plotType === "string" && plotTypes.includes(value.plotType))) &&
     (value.statisticalType === undefined ||
       [
+        "BAR",
+        "GROUPED_BAR",
+        "STACKED_BAR",
+        "PIE",
+        "DONUT",
+        "FILL_BETWEEN",
         "HISTOGRAM",
         "BOX",
         "VIOLIN",
         "HEXBIN",
+        "HEATMAP",
+        "PCOLORMESH",
+        "TRICONTOURF",
+        "SPECTROGRAM",
         "CONTOURF",
         "QUIVER",
         "STREAM",
+        "ERROR_BAND",
+        "CONFIDENCE_ELLIPSE",
       ].includes(String(value.statisticalType))) &&
-    (value.coordinateType === undefined || value.coordinateType === "TERNARY") &&
+    (value.coordinateType === undefined ||
+      value.coordinateType === "TERNARY" ||
+      value.coordinateType === "POLAR") &&
     (value.stepWhere === undefined ||
       (typeof value.stepWhere === "string" && stepPositions.includes(value.stepWhere)))
   );
@@ -774,7 +873,7 @@ export async function loadEngine(url: string): Promise<WasmEngine> {
 export function analyzeExpression(
   engine: WasmEngine,
   expression: string,
-): { independentVariable: "x" | "y"; variables: string[] } {
+): { independentVariable: "x" | "y"; variables: string[]; usesAns: boolean } {
   const encoded = new TextEncoder().encode(expression);
   const expressionPointer = engine.alloc(encoded.length);
   let resultPointer = 0;
@@ -799,13 +898,15 @@ export function analyzeExpression(
       decoded.ok !== true ||
       (decoded.independentVariable !== "x" && decoded.independentVariable !== "y") ||
       !Array.isArray(decoded.variables) ||
-      !decoded.variables.every((name) => typeof name === "string")
+      !decoded.variables.every((name) => typeof name === "string") ||
+      typeof decoded.usesAns !== "boolean"
     ) {
       throw new Error("This expression is incomplete or not supported yet.");
     }
     return {
       independentVariable: decoded.independentVariable,
       variables: decoded.variables,
+      usesAns: decoded.usesAns,
     };
   } finally {
     if (resultPointer && resultByteLength !== undefined) {
@@ -822,6 +923,7 @@ export function analyze3DExpression(
   kind: "curve" | "surface";
   independentVariable?: "x" | "y";
   variables: string[];
+  usesAns: boolean;
 } {
   const encoded = new TextEncoder().encode(expression);
   const expressionPointer = engine.alloc(encoded.length);
@@ -853,7 +955,8 @@ export function analyze3DExpression(
         decoded.independentVariable !== undefined &&
         decoded.independentVariable !== null) ||
       !Array.isArray(decoded.variables) ||
-      !decoded.variables.every((name) => typeof name === "string")
+      !decoded.variables.every((name) => typeof name === "string") ||
+      typeof decoded.usesAns !== "boolean"
     ) {
       throw new Error("This expression is incomplete or not supported yet.");
     }
@@ -865,6 +968,7 @@ export function analyze3DExpression(
       kind: decoded.kind,
       independentVariable,
       variables: decoded.variables,
+      usesAns: decoded.usesAns,
     };
   } finally {
     if (resultPointer && resultByteLength !== undefined) {
@@ -988,7 +1092,11 @@ export function sampleExpression(
   sliderValues: Record<string, number> = {},
   xLogScale = false,
   yLogScale = false,
+  ansValues?: Float64Array,
 ): { values: Float64Array; independentVariable: "x" | "y" } {
+  if (ansValues && ansValues.length !== sampleCount) {
+    throw new Error("Ans samples must match the graph sample count.");
+  }
   const encoded = new TextEncoder().encode(expression);
   const encodedVariables = new TextEncoder().encode(JSON.stringify(sliderValues));
   const expressionPointer = engine.alloc(encoded.length);
@@ -998,12 +1106,23 @@ export function sampleExpression(
   const outputAllocation = engine.alloc(outputAllocationLength);
   const outputPointer = Math.ceil(outputAllocation / Float64Array.BYTES_PER_ELEMENT) *
     Float64Array.BYTES_PER_ELEMENT;
+  const ansByteLength = (ansValues?.length ?? 0) * Float64Array.BYTES_PER_ELEMENT;
+  const ansAllocationLength = ansValues
+    ? ansByteLength + Float64Array.BYTES_PER_ELEMENT - 1
+    : 0;
+  const ansAllocation = ansValues ? engine.alloc(ansAllocationLength) : 0;
+  const ansPointer = ansValues
+    ? Math.ceil(ansAllocation / Float64Array.BYTES_PER_ELEMENT) * Float64Array.BYTES_PER_ELEMENT
+    : 0;
 
   try {
     new Uint8Array(engine.memory.buffer, expressionPointer, encoded.length).set(encoded);
     new Uint8Array(engine.memory.buffer, variablesPointer, encodedVariables.length).set(
       encodedVariables,
     );
+    if (ansValues) {
+      new Float64Array(engine.memory.buffer, ansPointer, ansValues.length).set(ansValues);
+    }
     const errorCode = engine.sample(
       expressionPointer,
       encoded.length,
@@ -1017,6 +1136,8 @@ export function sampleExpression(
       yLogScale ? 1 : 0,
       outputPointer,
       sampleCount,
+      ansPointer,
+      ansValues?.length ?? 0,
     );
     if (errorCode !== 0 && errorCode !== 4) {
       throw new Error(
@@ -1024,6 +1145,8 @@ export function sampleExpression(
           ? "The graph range is invalid."
           : errorCode === 5
             ? "Slider values must be finite numbers."
+          : errorCode === 6
+            ? "Ans needs a preceding visible expression row."
           : "This expression is incomplete or not supported yet.",
       );
     }
@@ -1033,6 +1156,9 @@ export function sampleExpression(
     };
   } finally {
     engine.dealloc(outputAllocation, outputAllocationLength);
+    if (ansValues) {
+      engine.dealloc(ansAllocation, ansAllocationLength);
+    }
     engine.dealloc(variablesPointer, encodedVariables.length);
     engine.dealloc(expressionPointer, encoded.length);
   }

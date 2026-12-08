@@ -35,6 +35,9 @@ describe("local scientific data import", () => {
         { name: "time", values: [0, 1] },
         { name: "reading, corrected", values: [1.25, 2.5] },
       ],
+      categoryColumns: [
+        { name: "note", values: ["first, row", 'say "yes"'] },
+      ],
       ignoredColumns: ["note"],
       rowCount: 2,
       sourceName: "measurements.csv",
@@ -46,6 +49,7 @@ describe("local scientific data import", () => {
     expect(parseCsv("x,y\n0,1\n1,\n").columns[1].values).toEqual([1, null]);
     expect(parseCsv("x,y\n0,1\n1,nope")).toMatchObject({
       columns: [{ name: "x", values: [0, 1] }],
+      categoryColumns: [{ name: "y", values: ["1", "nope"] }],
       ignoredColumns: ["y"],
     });
     expect(() => parseCsv('x,y\n0,"1')).toThrow(/unclosed quoted field/);

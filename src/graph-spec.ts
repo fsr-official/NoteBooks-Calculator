@@ -1,6 +1,8 @@
 import type { ImportedTable } from "./data-import";
 import type { FigureTheme, FigureTickDirection } from "./figure";
+import type { SliderBounds } from "./slider-playback";
 import type { AxisScale } from "./viewport";
+import type { ColorMapName } from "./color-maps";
 
 export const GRAPH_SPEC_VERSION = 1;
 export const MAX_GRAPH_SPEC_BYTES = 10 * 1024 * 1024;
@@ -11,15 +13,30 @@ export type ImportedPlotType =
   | "LINE"
   | "STEP"
   | "STEM"
+  | "BAR"
+  | "GROUPED_BAR"
+  | "STACKED_BAR"
+  | "PIE"
+  | "DONUT"
+  | "FILL_BETWEEN"
   | "HISTOGRAM"
   | "BOX"
   | "VIOLIN"
   | "HEXBIN"
+  | "HEATMAP"
+  | "PCOLORMESH"
+  | "TRICONTOURF"
+  | "SPECTROGRAM"
   | "CONTOURF"
+  | "CONTOUR"
   | "QUIVER"
   | "STREAM"
   | "POLAR"
-  | "TERNARY";
+  | "TERNARY"
+  | "ERROR_BAND"
+  | "CONFIDENCE_ELLIPSE"
+  | "STACKPLOT"
+  | "EVENTPLOT";
 
 export type GraphSpec = {
   version: 1;
@@ -35,6 +52,7 @@ export type GraphSpec = {
     annotationOffset: { x: number; y: number };
     panelIndex: number;
     sliderValues: Record<string, number>;
+    sliderBounds?: Record<string, SliderBounds>;
   }>;
   dsl?: {
     source: string;
@@ -44,6 +62,12 @@ export type GraphSpec = {
     table: ImportedTable;
     xColumn: string;
     yColumn: string;
+    y2Column?: string;
+    histogramWeightColumn?: string;
+    histogramCumulative?: boolean;
+    histogramDensity?: boolean;
+    confidenceLevel?: 0.9 | 0.95 | 0.99;
+    categoryColumn?: string;
     thirdColumn: string;
     zColumn: string;
     uColumn: string;
@@ -54,7 +78,7 @@ export type GraphSpec = {
     pointStyle: "POINT" | "OPEN" | "SQUARE" | "TRIANGLE" | "DIAMOND" | "CROSS" | "PLUS" | "STAR";
     pointSize: number;
     colorBy: "NONE" | "X" | "Y";
-    colorMap: "viridis" | "plasma" | "cividis";
+    colorMap: ColorMapName;
     showColorbar: boolean;
   };
   figure: {
@@ -68,6 +92,29 @@ export type GraphSpec = {
       showFrame: boolean;
       tickDirection: FigureTickDirection;
       showLegend: boolean;
+    };
+    xAxis?: {
+      tickPositions?: number[];
+      tickFormatter?: "auto" | "scientific" | "fixed";
+      tickPrecision?: number;
+      minorTicks?: boolean;
+      minorTickCount?: number;
+    };
+    yAxis?: {
+      tickPositions?: number[];
+      tickFormatter?: "auto" | "scientific" | "fixed";
+      tickPrecision?: number;
+      minorTicks?: boolean;
+      minorTickCount?: number;
+    };
+    spines?: Array<{
+      side: "top" | "bottom" | "left" | "right";
+      visible: boolean;
+    }>;
+    colorbar?: {
+      normalization?: "linear" | "log" | "symlog" | "power";
+      gamma?: number;
+      extend?: "neither" | "both" | "min" | "max";
     };
     viewport: { xMin: number; xMax: number; yMin: number; yMax: number };
     is3d: boolean;
@@ -100,6 +147,24 @@ function isSliderMap(value: unknown): value is Record<string, number> {
     );
 }
 
+function isSliderBoundsMap(value: unknown): value is Record<string, SliderBounds> {
+  return isRecord(value) &&
+    Object.keys(value).length <= 100 &&
+    Object.entries(value).every(([name, bounds]) =>
+      name.length > 0 &&
+      name.length <= 64 &&
+      isRecord(bounds) &&
+      isFiniteNumber(bounds.min) &&
+      isFiniteNumber(bounds.max) &&
+      Math.abs(bounds.min) <= 1e9 &&
+      Math.abs(bounds.max) <= 1e9 &&
+      bounds.min < bounds.max &&
+      isFiniteNumber(bounds.step) &&
+      bounds.step > 0 &&
+      bounds.step <= bounds.max - bounds.min
+    );
+}
+
 function isImportedTable(value: unknown): value is ImportedTable {
   if (!isRecord(value) || !Array.isArray(value.columns)) return false;
   if (
@@ -108,7 +173,10 @@ function isImportedTable(value: unknown): value is ImportedTable {
     (value.rowCount as number) > 100_000 ||
     value.columns.length === 0 ||
     value.columns.length > 128 ||
-    (value.rowCount as number) * value.columns.length > 1_000_000 ||
+    (value.rowCount as number) *
+      (value.columns.length +
+        (Array.isArray(value.categoryColumns) ? value.categoryColumns.length : 0)) >
+      1_000_000 ||
     !isBoundedString(value.sourceName, 256) ||
     (value.format !== "csv" && value.format !== "npy")
   ) {
@@ -130,7 +198,25 @@ function isImportedTable(value: unknown): value is ImportedTable {
     names.add(column.name);
     return true;
   });
-  return columnsValid &&
+  const categoriesValid = value.categoryColumns === undefined ||
+    (Array.isArray(value.categoryColumns) &&
+      value.categoryColumns.length <= 128 &&
+      value.categoryColumns.every((column) => {
+        if (
+          !isRecord(column) ||
+          !isBoundedString(column.name, 128) ||
+          column.name.trim().length === 0 ||
+          !Array.isArray(column.values) ||
+          column.values.length !== value.rowCount ||
+          !column.values.every((cell) => isBoundedString(cell, 10_000))
+        ) {
+          return false;
+        }
+        if (names.has(column.name)) return false;
+        names.add(column.name);
+        return true;
+      }));
+  return columnsValid && categoriesValid &&
     (value.ignoredColumns === undefined ||
       (Array.isArray(value.ignoredColumns) &&
         value.ignoredColumns.length <= 128 &&
@@ -139,6 +225,19 @@ function isImportedTable(value: unknown): value is ImportedTable {
 
 function isExpression(value: unknown): value is GraphSpec["expressions"][number] {
   if (!isRecord(value) || !isRecord(value.annotationOffset)) return false;
+  const sliderValues = value.sliderValues;
+  if (!isSliderMap(sliderValues)) return false;
+  if (value.sliderBounds !== undefined) {
+    if (
+      !isSliderBoundsMap(value.sliderBounds) ||
+      !Object.entries(value.sliderBounds).every(([name, bounds]) =>
+        sliderValues[name] === undefined ||
+        (sliderValues[name] >= bounds.min && sliderValues[name] <= bounds.max)
+      )
+    ) {
+      return false;
+    }
+  }
   return isBoundedString(value.latex, 4_000) &&
     typeof value.visible === "boolean" &&
     typeof value.annotationArrow === "boolean" &&
@@ -155,8 +254,7 @@ function isExpression(value: unknown): value is GraphSpec["expressions"][number]
     Math.abs(value.annotationOffset.y) <= 200 &&
     Number.isInteger(value.panelIndex) &&
     (value.panelIndex as number) >= 0 &&
-    (value.panelIndex as number) <= 3 &&
-    isSliderMap(value.sliderValues);
+    (value.panelIndex as number) <= 3;
 }
 
 function isImportedData(value: unknown): value is NonNullable<GraphSpec["importedData"]> {
@@ -168,13 +266,17 @@ function isImportedData(value: unknown): value is NonNullable<GraphSpec["importe
     value.zColumn,
     value.uColumn,
     value.vColumn,
+    ...(value.histogramWeightColumn === undefined ? [] : [value.histogramWeightColumn]),
   ];
   if (
     !isImportedTable(value.table) ||
     !columnNames.every((name) => isBoundedString(name, 128)) ||
     ![
-      "LINE", "STEP", "STEM", "HISTOGRAM", "BOX", "VIOLIN", "HEXBIN",
-      "CONTOURF", "QUIVER", "STREAM", "POLAR", "TERNARY",
+      "LINE", "STEP", "STEM", "BAR", "GROUPED_BAR", "STACKED_BAR", "PIE",
+      "DONUT", "FILL_BETWEEN", "HISTOGRAM", "BOX", "VIOLIN", "HEXBIN",
+      "HEATMAP", "PCOLORMESH", "TRICONTOURF", "SPECTROGRAM",
+      "CONTOURF", "CONTOUR", "QUIVER", "STREAM", "POLAR", "TERNARY",
+      "ERROR_BAND", "CONFIDENCE_ELLIPSE", "STACKPLOT", "EVENTPLOT",
     ].includes(String(value.plotType)) ||
     !["PRE", "POST", "MID"].includes(String(value.stepWhere)) ||
     typeof value.showPoints !== "boolean" ||
@@ -185,8 +287,34 @@ function isImportedData(value: unknown): value is NonNullable<GraphSpec["importe
     value.pointSize < 2 ||
     value.pointSize > 24 ||
     !["NONE", "X", "Y"].includes(String(value.colorBy)) ||
-    !["viridis", "plasma", "cividis"].includes(String(value.colorMap)) ||
+    !["viridis", "plasma", "cividis", "inferno", "magma", "turbo", "hot", "cool", "spring", "summer", "autumn", "winter", "gray", "bone", "copper", "jet", "rainbow", "gnuplot", "gnuplot2", "cubehelix", "twilight", "twilight_shifted"].includes(String(value.colorMap)) ||
     typeof value.showColorbar !== "boolean"
+  ) {
+    return false;
+  }
+  if (
+    (value.y2Column !== undefined && !isBoundedString(value.y2Column, 128)) ||
+    (value.categoryColumn !== undefined && !isBoundedString(value.categoryColumn, 128)) ||
+    (value.histogramWeightColumn !== undefined &&
+      !isBoundedString(value.histogramWeightColumn, 128)) ||
+    (value.histogramCumulative !== undefined &&
+      typeof value.histogramCumulative !== "boolean") ||
+    (value.histogramDensity !== undefined &&
+      typeof value.histogramDensity !== "boolean") ||
+    (value.confidenceLevel !== undefined &&
+      value.confidenceLevel !== 0.9 &&
+      value.confidenceLevel !== 0.95 &&
+      value.confidenceLevel !== 0.99)
+  ) {
+    return false;
+  }
+  if (
+    (value.histogramWeightColumn !== undefined &&
+      value.plotType !== "HISTOGRAM") ||
+    ((value.histogramCumulative !== undefined || value.histogramDensity !== undefined) &&
+      value.plotType !== "HISTOGRAM") ||
+    (value.confidenceLevel !== undefined &&
+      value.plotType !== "CONFIDENCE_ELLIPSE")
   ) {
     return false;
   }
@@ -200,26 +328,135 @@ function isImportedData(value: unknown): value is NonNullable<GraphSpec["importe
   if (
     xValues.length !== table.rowCount ||
     yValues.length !== table.rowCount ||
-    value.xColumn === value.yColumn
+    (value.xColumn === value.yColumn && value.plotType !== "HISTOGRAM")
   ) {
     return false;
   }
   const plotType = value.plotType as ImportedPlotType;
+  const twoYPlots = [
+    "GROUPED_BAR", "STACKED_BAR", "FILL_BETWEEN", "ERROR_BAND",
+  ].includes(plotType);
+  const y2Values = value.y2Column === undefined ? [] : selectedValues(value.y2Column);
+  if (
+    (twoYPlots &&
+      (y2Values.length !== table.rowCount ||
+        value.y2Column === value.xColumn ||
+        value.y2Column === value.yColumn)) ||
+    (!twoYPlots && value.y2Column !== undefined && y2Values.length !== table.rowCount)
+  ) {
+    return false;
+  }
+  if (
+    plotType === "HISTOGRAM" &&
+    value.y2Column !== undefined &&
+    (value.y2Column === value.xColumn || value.y2Column === value.yColumn)
+  ) {
+    return false;
+  }
+  if (
+    value.histogramWeightColumn !== undefined &&
+    (value.histogramWeightColumn === value.yColumn ||
+      value.histogramWeightColumn === value.y2Column ||
+      selectedValues(value.histogramWeightColumn).length !== table.rowCount ||
+      selectedValues(value.histogramWeightColumn).some((weight) =>
+        weight !== null && (!isFiniteNumber(weight) || weight < 0)
+      ) ||
+      !selectedValues(value.histogramWeightColumn).some((weight) =>
+        weight !== null && weight > 0
+      ))
+  ) {
+    return false;
+  }
+  if (plotType === "ERROR_BAND") {
+    const errors = selectedValues(value.y2Column as string);
+    if (errors.some((error) => error === null || !isFiniteNumber(error) || error < 0)) {
+      return false;
+    }
+  }
+  if (plotType === "CONFIDENCE_ELLIPSE") {
+    const paired = xValues.flatMap((x, index) => {
+      const y = yValues[index];
+      return x !== null && y !== null ? [{ x, y }] : [];
+    });
+    if (paired.length < 3) return false;
+    const meanX = paired.reduce((sum, point) => sum + point.x, 0) / paired.length;
+    const meanY = paired.reduce((sum, point) => sum + point.y, 0) / paired.length;
+    const varianceX = paired.reduce((sum, point) => sum + (point.x - meanX) ** 2, 0);
+    const varianceY = paired.reduce((sum, point) => sum + (point.y - meanY) ** 2, 0);
+    const covariance = paired.reduce(
+      (sum, point) => sum + (point.x - meanX) * (point.y - meanY),
+      0,
+    );
+    if (
+      ![meanX, meanY, varianceX, varianceY, covariance].every(Number.isFinite) ||
+      varianceX <= 0 ||
+      varianceY <= 0 ||
+      varianceX * varianceY - covariance * covariance <= 0
+    ) {
+      return false;
+    }
+  }
+  if (
+    value.categoryColumn !== undefined &&
+    value.categoryColumn !== "" &&
+    !(table.categoryColumns ?? []).some((column) => column.name === value.categoryColumn)
+  ) {
+    return false;
+  }
+  if (["BAR", "GROUPED_BAR", "STACKED_BAR"].includes(plotType)) {
+    const positions = new Set<number>();
+    for (let index = 0; index < table.rowCount; index += 1) {
+      const x = xValues[index];
+      if (x === null) continue;
+      if (positions.has(x)) return false;
+      positions.add(x);
+      if (
+        [yValues[index], ...(twoYPlots ? [y2Values[index]] : [])]
+          .some((amount) => amount !== null && !isFiniteNumber(amount))
+      ) {
+        return false;
+      }
+    }
+  }
+  if (["PIE", "DONUT"].includes(plotType)) {
+    const values = yValues.filter((amount): amount is number => amount !== null);
+    const total = values.reduce((sum, amount) => sum + amount, 0);
+    if (
+      values.length < 2 ||
+      values.length > 32 ||
+      values.some((amount) => amount < 0) ||
+      !Number.isFinite(total) ||
+      total <= 0
+    ) {
+      return false;
+    }
+  }
   const supportsColorbar = plotType === "HEXBIN" ||
-    plotType === "CONTOURF" ||
-    (!["HISTOGRAM", "BOX", "VIOLIN", "QUIVER", "STREAM"].includes(plotType) &&
+    ["CONTOURF", "CONTOUR", "HEATMAP", "PCOLORMESH", "TRICONTOURF", "SPECTROGRAM"]
+      .includes(plotType) ||
+    (![
+      "BAR", "GROUPED_BAR", "STACKED_BAR", "PIE", "DONUT", "FILL_BETWEEN",
+      "HISTOGRAM", "BOX", "VIOLIN", "QUIVER", "STREAM", "ERROR_BAND",
+      "CONFIDENCE_ELLIPSE", "POLAR", "TERNARY", "STACKPLOT", "EVENTPLOT",
+    ].includes(plotType) &&
       value.colorBy !== "NONE" &&
       value.showPoints === true);
   if (value.showColorbar === true && !supportsColorbar) return false;
   const distinctColumns = plotType === "TERNARY"
     ? [value.xColumn, value.yColumn, value.thirdColumn]
-    : plotType === "CONTOURF"
+    : ["CONTOURF", "HEATMAP", "PCOLORMESH", "TRICONTOURF"].includes(plotType)
     ? [value.xColumn, value.yColumn, value.zColumn]
     : plotType === "QUIVER" || plotType === "STREAM"
     ? [value.xColumn, value.yColumn, value.uColumn, value.vColumn]
     : [];
   if (new Set(distinctColumns).size !== distinctColumns.length) return false;
-  if (plotType === "CONTOURF" || plotType === "QUIVER" || plotType === "STREAM") {
+  if (
+    plotType === "CONTOURF" ||
+    plotType === "HEATMAP" ||
+    plotType === "PCOLORMESH" ||
+    plotType === "QUIVER" ||
+    plotType === "STREAM"
+  ) {
     const xGrid = new Set<number>();
     const yGrid = new Set<number>();
     const coordinates = new Set<string>();
@@ -243,13 +480,68 @@ function isImportedData(value: unknown): value is NonNullable<GraphSpec["importe
     ) {
       return false;
     }
-    const requiredFieldColumns = plotType === "CONTOURF"
+    const requiredFieldColumns = plotType === "CONTOURF" ||
+        plotType === "HEATMAP" ||
+        plotType === "PCOLORMESH"
       ? [value.zColumn as string]
       : [value.uColumn as string, value.vColumn as string];
     if (
       requiredFieldColumns.some((name) =>
         selectedValues(name).length !== table.rowCount ||
         selectedValues(name).some((cell) => cell === null)
+      )
+    ) {
+      return false;
+    }
+  } else if (plotType === "TRICONTOURF") {
+    const zValues = selectedValues(value.zColumn as string);
+    if (
+      table.rowCount < 3 ||
+      table.rowCount > 1_000 ||
+      zValues.length !== table.rowCount ||
+      xValues.some((x, index) =>
+        x === null || yValues[index] === null || zValues[index] === null
+      ) ||
+      new Set(xValues.map((x, index) => `${x}\u0000${yValues[index]}`)).size !== table.rowCount
+    ) {
+      return false;
+    }
+    const first = xValues.findIndex((x, index) =>
+      xValues[0] !== null && yValues[0] !== null && x !== xValues[0] ||
+      yValues[index] !== yValues[0]
+    );
+    if (first < 0) return false;
+    const x0 = xValues[0] as number;
+    const y0 = yValues[0] as number;
+    const x1 = xValues[first] as number;
+    const y1 = yValues[first] as number;
+    if (!xValues.some((x, index) =>
+      x !== null && yValues[index] !== null &&
+      Math.abs((x1 - x0) * (yValues[index] as number - y0) -
+        (y1 - y0) * (x - x0)) > 1e-12
+    )) {
+      return false;
+    }
+  } else if (plotType === "SPECTROGRAM") {
+    if (
+      table.rowCount < 192 ||
+      table.rowCount > 8_192 ||
+      xValues.some((x, index) =>
+        x === null || yValues[index] === null ||
+        (index > 0 && (x as number) <= (xValues[index - 1] as number))
+      )
+    ) {
+      return false;
+    }
+    const step = (xValues[1] as number) - (xValues[0] as number);
+    if (
+      !Number.isFinite(step) ||
+      step <= 0 ||
+      xValues.some((x, index) =>
+        index > 1 &&
+        Math.abs(
+          ((x as number) - (xValues[index - 1] as number)) - step,
+        ) > Math.max(step * 1e-4, Number.EPSILON * Math.max(1, Math.abs(x as number)) * 32)
       )
     ) {
       return false;
@@ -275,7 +567,9 @@ function isImportedData(value: unknown): value is NonNullable<GraphSpec["importe
       return false;
     }
   }
-  return xValues.some((x, index) => x !== null && yValues[index] !== null);
+  return plotType === "HISTOGRAM"
+    ? yValues.some((y) => y !== null)
+    : xValues.some((x, index) => x !== null && yValues[index] !== null);
 }
 
 function isCamera(value: unknown): value is NonNullable<GraphSpec["figure"]["camera"]> {
@@ -301,18 +595,18 @@ export function isGraphSpec(value: unknown): value is GraphSpec {
   const appearance = figure.appearance;
   const viewport = figure.viewport;
   const axes3d = figure.axes3d;
+  const dslValid = value.dsl === undefined ||
+    (isRecord(value.dsl) &&
+      isBoundedString(value.dsl.source, MAX_DSL_SOURCE_CHARS) &&
+      isSliderMap(value.dsl.sliderValues));
   if (
     value.version !== GRAPH_SPEC_VERSION ||
     (value.mode !== "expressions" && value.mode !== "dsl") ||
     !Array.isArray(value.expressions) ||
     value.expressions.length > MAX_EXPRESSIONS ||
     !value.expressions.every(isExpression) ||
-    (value.mode === "dsl" &&
-      (!isRecord(value.dsl) ||
-        !isBoundedString(value.dsl.source, MAX_DSL_SOURCE_CHARS) ||
-        !isSliderMap(value.dsl.sliderValues) ||
-        value.expressions.length > 0)) ||
-    (value.mode === "expressions" && value.dsl !== undefined) ||
+    !dslValid ||
+    (value.mode === "dsl" && (value.dsl === undefined || value.expressions.length > 0)) ||
     (value.importedData !== undefined && value.mode !== "expressions") ||
     !isRecord(layout) ||
     !Number.isInteger(layout.rows) ||
@@ -394,7 +688,12 @@ export function isGraphSpec(value: unknown): value is GraphSpec {
     const data = value.importedData;
     if (!isImportedData(data)) return false;
     if (
-      ["CONTOURF", "QUIVER", "STREAM"].includes(data.plotType) &&
+      [
+        "BAR", "GROUPED_BAR", "STACKED_BAR", "PIE", "DONUT",
+        "HISTOGRAM", "ERROR_BAND", "CONFIDENCE_ELLIPSE",
+        "CONTOURF", "HEATMAP", "PCOLORMESH", "TRICONTOURF",
+        "SPECTROGRAM", "QUIVER", "STREAM", "POLAR", "TERNARY",
+      ].includes(data.plotType) &&
       (scales.x !== "linear" || scales.y !== "linear")
     ) {
       return false;
@@ -410,6 +709,7 @@ export function isGraphSpec(value: unknown): value is GraphSpec {
         data.zColumn,
         data.uColumn,
         data.vColumn,
+        ...(data.histogramWeightColumn === undefined ? [] : [data.histogramWeightColumn]),
       ].some((name) =>
         name !== "__row_index__" &&
         !data.table.columns.some((column) => column.name === name)

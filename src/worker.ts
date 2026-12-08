@@ -5,6 +5,7 @@ import {
   sampleDesmosDsl,
   sampleExpression,
   sampleSurface,
+  type DslSourceCompileResult,
   type DslDiagnostic,
   type NativeGraphDocument,
 } from "./engine";
@@ -46,6 +47,18 @@ type DslPlotRequest = {
 };
 
 type PlotRequest = ExpressionPlotRequest | DslPlotRequest;
+type DslCompileRequest = {
+  kind: "compile-dsl";
+  requestId: number;
+  source: string;
+  is3d: boolean;
+  plane: "xy" | "xz" | "yz";
+  xLogScale: boolean;
+  yLogScale: boolean;
+  zLogScale: boolean;
+  sliderValues: Record<string, number>;
+};
+type WorkerRequest = PlotRequest | DslCompileRequest;
 
 type PlotResult = {
   id: string;
@@ -82,13 +95,52 @@ type WorkerResult = {
   graph?: NativeGraphDocument;
   dslDiagnostics?: DslDiagnostic[];
 };
+type DslCompileResult = {
+  kind: "dsl-compile-result";
+  requestId: number;
+  result?: DslSourceCompileResult;
+  fatalError?: string;
+};
 
 const enginePromise = loadEngine(engineWasmUrl);
 
-self.addEventListener("message", async (event: MessageEvent<PlotRequest>) => {
+self.addEventListener("message", async (event: MessageEvent<WorkerRequest>) => {
   const request = event.data;
   try {
     const engine = await enginePromise;
+    if (request.kind === "compile-dsl") {
+      const sampled = sampleDesmosDsl(
+        engine,
+        request.source,
+        -10,
+        10,
+        -6,
+        6,
+        request.is3d ? 128 : 512,
+        request.sliderValues,
+        true,
+        {
+          is3d: request.is3d,
+          xLogScale: request.is3d && request.xLogScale,
+          yLogScale: request.is3d && request.yLogScale,
+          zLogScale: request.is3d && request.zLogScale,
+          plane: request.plane,
+        },
+      );
+      const result: DslSourceCompileResult = sampled.ok
+        ? {
+            ok: true,
+            output: sampled.output,
+            diagnostics: sampled.diagnostics,
+          }
+        : { ok: false, diagnostics: sampled.diagnostics };
+      self.postMessage({
+        kind: "dsl-compile-result",
+        requestId: request.requestId,
+        result,
+      } satisfies DslCompileResult);
+      return;
+    }
     if (request.kind === "desmos-dsl") {
       const result = sampleDesmosDsl(
         engine,
@@ -193,6 +245,8 @@ self.addEventListener("message", async (event: MessageEvent<PlotRequest>) => {
     }
 
     const results: PlotResult[] = [];
+    let previousSamples: Float64Array | undefined;
+    let previousIndependentVariable: "x" | "y" | undefined;
     for (const expression of request.expressions) {
       try {
         const analysis = request.is3d
@@ -202,11 +256,22 @@ self.addEventListener("message", async (event: MessageEvent<PlotRequest>) => {
           results.push({ id: expression.id, variables: analysis.variables });
           continue;
         }
+        if (request.is3d && analysis.usesAns) {
+          throw new Error("Ans is only available between visible 2D expression rows.");
+        }
+        if (
+          analysis.usesAns &&
+          (!previousSamples || previousIndependentVariable !== analysis.independentVariable)
+        ) {
+          throw new Error("Ans needs a preceding visible 2D expression on the same axis.");
+        }
         const variableValues: Record<string, number> = {};
         for (const name of analysis.variables) {
           variableValues[name] = request.sliderValues[name] ?? 1;
         }
         if (analysis.kind === "surface") {
+          previousSamples = undefined;
+          previousIndependentVariable = undefined;
           const columns = 64;
           const rows = 64;
           const zValues = sampleSurface(
@@ -257,7 +322,10 @@ self.addEventListener("message", async (event: MessageEvent<PlotRequest>) => {
           variableValues,
           xAxisLog,
           yAxisLog,
+          analysis.usesAns ? previousSamples : undefined,
         );
+        previousSamples = request.is3d ? undefined : values;
+        previousIndependentVariable = request.is3d ? undefined : independentVariable;
         results.push({
           id: expression.id,
           variables: analysis.variables,
@@ -266,6 +334,8 @@ self.addEventListener("message", async (event: MessageEvent<PlotRequest>) => {
           plane: request.plane,
         });
       } catch (error) {
+        previousSamples = undefined;
+        previousIndependentVariable = undefined;
         results.push({
           id: expression.id,
           error: error instanceof Error ? error.message : "The expression could not be graphed.",
@@ -287,9 +357,17 @@ self.addEventListener("message", async (event: MessageEvent<PlotRequest>) => {
     );
     self.postMessage({ revision: request.revision, results }, { transfer });
   } catch (error) {
-    self.postMessage({
-      revision: request.revision,
-      fatalError: error instanceof Error ? error.message : "The math engine could not start.",
-    });
+    const fatalError = error instanceof Error
+      ? error.message
+      : "The math engine could not start.";
+    if (request.kind === "compile-dsl") {
+      self.postMessage({
+        kind: "dsl-compile-result",
+        requestId: request.requestId,
+        fatalError,
+      } satisfies DslCompileResult);
+    } else {
+      self.postMessage({ revision: request.revision, fatalError } satisfies WorkerResult);
+    }
   }
 });

@@ -1,4 +1,5 @@
 import { colorMapGradient, type ColorMapName } from "./color-maps";
+import { lightenGraphColor } from "./graph-colors";
 
 export const FIGURE_SCHEMA_VERSION = 1 as const;
 export const DEFAULT_FIGURE_SIZE = { widthMm: 180, heightMm: 110 } as const;
@@ -8,6 +9,16 @@ export type FigurePoint = { x: number; y: number } | null;
 export type FigureAxisScale = "linear" | "log" | "symlog";
 export type FigureTheme = "paper" | "night" | "monochrome";
 export type FigureTickDirection = "none" | "inside" | "outside";
+
+export type FigureSpineSide = "top" | "bottom" | "left" | "right";
+export type FigureSpine = {
+  side: FigureSpineSide;
+  visible: boolean;
+  position?: "data" | "axes" | "outward";
+  positionValue?: number;
+  bounds?: { min: number; max: number };
+  style?: FigureStyle;
+};
 export type FigureThemeColors = {
   background: string;
   grid: string;
@@ -45,6 +56,11 @@ export type FigureAxis = {
   scale: FigureAxisScale;
   label?: string;
   shareGroup?: string;
+  tickPositions?: number[];
+  tickFormatter?: "auto" | "scientific" | "fixed" | ((value: number) => string);
+  tickPrecision?: number;
+  minorTicks?: boolean;
+  minorTickCount?: number;
 };
 
 export type FigureStyle = {
@@ -127,9 +143,11 @@ export type FigurePrimitive =
 
 export type FigurePanel = {
   id: string;
+  projection?: "polar";
   xAxis: FigureAxis;
   yAxis: FigureAxis;
   primitives: FigurePrimitive[];
+  spines?: FigureSpine[];
 };
 
 export type FigureLegendItem = {
@@ -140,11 +158,15 @@ export type FigureLegendItem = {
   marker?: string;
 };
 
+export type FigureColorbarNormalization = "linear" | "log" | "symlog" | "power";
 export type FigureColorbar = {
   colorMap: ColorMapName;
   min: number;
   max: number;
   label: string;
+  normalization?: FigureColorbarNormalization;
+  gamma?: number;
+  extend?: "neither" | "both" | "min" | "max";
 };
 
 export type FigureDocument = {
@@ -234,6 +256,11 @@ function niceStep(raw: number): number {
 }
 
 function tickValues(axis: FigureAxis, targetCount: number): number[] {
+  if (axis.tickPositions && axis.tickPositions.length > 0) {
+    return axis.tickPositions.filter(
+      (t) => Number.isFinite(t) && t >= axis.min && t <= axis.max
+    );
+  }
   const minimum = axisTransform(axis.min, axis);
   const maximum = axisTransform(axis.max, axis);
   const range = maximum - minimum;
@@ -248,10 +275,38 @@ function tickValues(axis: FigureAxis, targetCount: number): number[] {
   return values;
 }
 
-function formatTick(value: number): string {
+function formatTick(value: number, axis?: FigureAxis): string {
+  if (axis?.tickFormatter) {
+    if (typeof axis.tickFormatter === "function") {
+      return axis.tickFormatter(value);
+    }
+    if (axis.tickFormatter === "scientific") {
+      return value.toExponential(axis.tickPrecision ?? 2);
+    }
+    if (axis.tickFormatter === "fixed") {
+      return value.toFixed(axis.tickPrecision ?? 2);
+    }
+  }
   if (Math.abs(value) < 1e-10) return "0";
   if (Math.abs(value) >= 1e6 || Math.abs(value) < 1e-4) return value.toExponential(1);
   return Number(value.toPrecision(4)).toString();
+}
+
+function minorTickValues(axis: FigureAxis, majorTicks: number[]): number[] {
+  if (!axis.minorTicks || majorTicks.length < 2) return [];
+  const count = axis.minorTickCount ?? 4;
+  const minors: number[] = [];
+  for (let i = 0; i < majorTicks.length - 1; i++) {
+    const start = majorTicks[i];
+    const end = majorTicks[i + 1];
+    for (let j = 1; j <= count; j++) {
+      const minor = start + (end - start) * j / (count + 1);
+      if (minor > axis.min && minor < axis.max) {
+        minors.push(minor);
+      }
+    }
+  }
+  return minors;
 }
 
 function dashArray(style: FigureStyle): string {
@@ -305,6 +360,38 @@ function validAxis(axis: FigureAxis, label: string): void {
   if (axis.scale === "log" && axis.min <= 0) {
     throw new Error(`${label} logarithmic range must be positive.`);
   }
+  if (axis.tickPositions !== undefined) {
+    if (!Array.isArray(axis.tickPositions)) {
+      throw new Error(`${label} tickPositions must be an array.`);
+    }
+    for (const pos of axis.tickPositions) {
+      if (!Number.isFinite(pos)) {
+        throw new Error(`${label} tickPositions must contain finite numbers.`);
+      }
+    }
+    if (axis.tickPositions.length > 100) {
+      throw new Error(`${label} tickPositions may contain at most 100 entries.`);
+    }
+  }
+  if (axis.tickFormatter !== undefined) {
+    const validFormatters = ["auto", "scientific", "fixed"];
+    if (typeof axis.tickFormatter !== "function" && !validFormatters.includes(axis.tickFormatter)) {
+      throw new Error(`${label} tickFormatter must be "auto", "scientific", "fixed", or a function.`);
+    }
+  }
+  if (axis.tickPrecision !== undefined) {
+    if (!Number.isInteger(axis.tickPrecision) || axis.tickPrecision < 0 || axis.tickPrecision > 10) {
+      throw new Error(`${label} tickPrecision must be an integer between 0 and 10.`);
+    }
+  }
+  if (axis.minorTicks !== undefined && typeof axis.minorTicks !== "boolean") {
+    throw new Error(`${label} minorTicks must be a boolean.`);
+  }
+  if (axis.minorTickCount !== undefined) {
+    if (!Number.isInteger(axis.minorTickCount) || axis.minorTickCount < 1 || axis.minorTickCount > 10) {
+      throw new Error(`${label} minorTickCount must be an integer between 1 and 10.`);
+    }
+  }
 }
 
 function validateFigure(figure: FigureDocument): void {
@@ -357,7 +444,13 @@ function validateFigure(figure: FigureDocument): void {
       !Number.isFinite(figure.colorbar.min) ||
       !Number.isFinite(figure.colorbar.max) ||
       figure.colorbar.min > figure.colorbar.max ||
-      figure.colorbar.label.length > 80
+      figure.colorbar.label.length > 80 ||
+      (figure.colorbar.normalization !== undefined &&
+        !["linear", "log", "symlog", "power"].includes(figure.colorbar.normalization)) ||
+      (figure.colorbar.gamma !== undefined &&
+        (!Number.isFinite(figure.colorbar.gamma) || figure.colorbar.gamma <= 0)) ||
+      (figure.colorbar.extend !== undefined &&
+        !["neither", "both", "min", "max"].includes(figure.colorbar.extend))
     )
   ) {
     throw new Error("Figure colorbar settings are invalid.");
@@ -390,6 +483,35 @@ function validateFigure(figure: FigureDocument): void {
   for (const panel of figure.panels) {
     validAxis(panel.xAxis, `Panel ${panel.id} x-axis`);
     validAxis(panel.yAxis, `Panel ${panel.id} y-axis`);
+    if (
+      panel.projection !== undefined &&
+      (panel.projection !== "polar" ||
+        panel.xAxis.scale !== "linear" ||
+        panel.yAxis.scale !== "linear")
+    ) {
+      throw new Error(`Panel ${panel.id} has an unsupported projection or axis scale.`);
+    }
+    if (panel.spines !== undefined) {
+      if (!Array.isArray(panel.spines)) {
+        throw new Error(`Panel ${panel.id} spines must be an array.`);
+      }
+      for (const spine of panel.spines) {
+        if (!["top", "bottom", "left", "right"].includes(spine.side)) {
+          throw new Error(`Panel ${panel.id} spine side must be one of: top, bottom, left, right.`);
+        }
+        if (typeof spine.visible !== "boolean") {
+          throw new Error(`Panel ${panel.id} spine visible must be a boolean.`);
+        }
+        if (spine.position !== undefined && !["data", "axes", "outward"].includes(spine.position)) {
+          throw new Error(`Panel ${panel.id} spine position must be "data", "axes", or "outward".`);
+        }
+        if (spine.bounds !== undefined) {
+          if (!Number.isFinite(spine.bounds.min) || !Number.isFinite(spine.bounds.max) || spine.bounds.min >= spine.bounds.max) {
+            throw new Error(`Panel ${panel.id} spine bounds must be finite with min < max.`);
+          }
+        }
+      }
+    }
     primitiveCount += panel.primitives.length;
     for (const primitive of panel.primitives) {
       if (primitive.kind === "line") validateLabel(primitive.label, primitive.id);
@@ -514,8 +636,10 @@ function renderPrimitive(
   map: (point: { x: number; y: number }) => { x: number; y: number },
   plotWidth: number,
   plotHeight: number,
+  darkGraph: boolean,
 ): string {
-  const color = escapeXml(primitive.kind === "text" ? primitive.color : primitive.style.color);
+  const sourceColor = primitive.kind === "text" ? primitive.color : primitive.style.color;
+  const color = escapeXml(darkGraph ? lightenGraphColor(sourceColor) : sourceColor);
   if (primitive.kind === "text") {
     const position = map(primitive.point);
     if (!Number.isFinite(position.x) || !Number.isFinite(position.y)) return "";
@@ -641,7 +765,7 @@ function renderPrimitive(
       position.x,
       position.y,
       primitive.size / 2,
-      primitive.style.color,
+      color,
       primitive.style.opacity ?? 1,
     );
     if (!primitive.label) return marker;
@@ -693,6 +817,7 @@ function renderLegend(
   x: number,
   y: number,
   theme: FigureThemeColors,
+  darkGraph: boolean,
 ): string {
   if (items.length === 0) return "";
   const width = Math.min(180, Math.max(92, ...items.map((item) => item.label.length * 6.4 + 42)));
@@ -704,9 +829,10 @@ function renderLegend(
     const centerY = y + 14 + index * 18;
     const dash = dashArray({ color: item.color, width: item.width, dash: item.dash });
     const dashAttribute = dash ? ` stroke-dasharray="${escapeXml(dash)}"` : "";
-    output.push(`<path d="M${safeNumber(x + 8)} ${safeNumber(centerY)}H${safeNumber(x + 28)}" fill="none" stroke="${escapeXml(item.color)}" stroke-width="${safeNumber(item.width)}"${dashAttribute}/>`);
+    const color = darkGraph ? lightenGraphColor(item.color) : item.color;
+    output.push(`<path d="M${safeNumber(x + 8)} ${safeNumber(centerY)}H${safeNumber(x + 28)}" fill="none" stroke="${escapeXml(color)}" stroke-width="${safeNumber(item.width)}"${dashAttribute}/>`);
     if (item.marker) {
-      output.push(markerShape(item.marker, x + 18, centerY, 3.2, item.color, 1));
+      output.push(markerShape(item.marker, x + 18, centerY, 3.2, color, 1));
     }
     output.push(`<text x="${safeNumber(x + 34)}" y="${safeNumber(centerY + 4)}" fill="${theme.text}" font-family="Helvetica, Arial, sans-serif" font-size="11">${escapeXml(item.label)}</text>`);
   });
@@ -719,21 +845,39 @@ function renderColorbar(
   y: number,
   theme: FigureThemeColors,
   id: number,
+  darkGraph: boolean,
 ): string {
   const gradientId = `figure-colorbar-${id}`;
+  const normalization = colorbar.normalization ?? "linear";
+  const gamma = colorbar.gamma ?? 1;
   const stops = colorMapGradient(colorbar.colorMap)
-    .map((color, index, colors) =>
-      `<stop offset="${safeNumber((index / (colors.length - 1)) * 100)}%" stop-color="${escapeXml(color)}"/>`,
-    )
+    .map((color, index, colors) => {
+      const t = index / (colors.length - 1);
+      let normalizedT: number;
+      if (normalization === "log") {
+        normalizedT = t <= 0 ? 0 : Math.log10(t * 99 + 1) / 2;
+      } else if (normalization === "symlog") {
+        const threshold = 1;
+        normalizedT = Math.sign(t - 0.5) * Math.log10(1 + Math.abs(t - 0.5) * 2 / threshold) / Math.log10(1 + 0.5 * 2 / threshold) + 0.5;
+      } else if (normalization === "power") {
+        normalizedT = Math.pow(t, gamma);
+      } else {
+        normalizedT = t;
+      }
+      return `<stop offset="${safeNumber(normalizedT * 100)}%" stop-color="${escapeXml(darkGraph ? lightenGraphColor(color) : color)}"/>`;
+    })
     .join("");
   const barHeight = 84;
+  const extend = colorbar.extend ?? "neither";
+  const showMin = extend !== "max";
+  const showMax = extend !== "min";
   return [
     `<defs><linearGradient id="${gradientId}" x1="0%" y1="100%" x2="0%" y2="0%">${stops}</linearGradient></defs>`,
     `<text x="${safeNumber(x + 24)}" y="${safeNumber(y - 6)}" fill="${theme.text}" font-family="Helvetica, Arial, sans-serif" font-size="10" text-anchor="end">${escapeXml(colorbar.label)}</text>`,
     `<rect x="${safeNumber(x)}" y="${safeNumber(y)}" width="12" height="${barHeight}" fill="url(#${gradientId})" stroke="${theme.axis}" stroke-width="0.6"/>`,
-    `<text x="${safeNumber(x - 4)}" y="${safeNumber(y + 4)}" fill="${theme.text}" font-family="Helvetica, Arial, sans-serif" font-size="9" text-anchor="end">${escapeXml(formatTick(colorbar.max))}</text>`,
-    `<text x="${safeNumber(x - 4)}" y="${safeNumber(y + barHeight)}" fill="${theme.text}" font-family="Helvetica, Arial, sans-serif" font-size="9" text-anchor="end">${escapeXml(formatTick(colorbar.min))}</text>`,
-  ].join("");
+    showMax ? `<text x="${safeNumber(x - 4)}" y="${safeNumber(y + 4)}" fill="${theme.text}" font-family="Helvetica, Arial, sans-serif" font-size="9" text-anchor="end">${escapeXml(formatTick(colorbar.max))}</text>` : "",
+    showMin ? `<text x="${safeNumber(x - 4)}" y="${safeNumber(y + barHeight)}" fill="${theme.text}" font-family="Helvetica, Arial, sans-serif" font-size="9" text-anchor="end">${escapeXml(formatTick(colorbar.min))}</text>` : "",
+  ].filter(Boolean).join("");
 }
 
 function renderPanel(
@@ -745,6 +889,7 @@ function renderPanel(
   tickDirection: FigureTickDirection,
   legend: FigureLegendItem[] | undefined,
   colorbar: FigureColorbar | undefined,
+  darkGraph: boolean,
   offsetX: number,
   offsetY: number,
   cellWidth: number,
@@ -756,16 +901,29 @@ function renderPanel(
   const plotHeight = Math.max(1, cellHeight - margins.top - margins.bottom);
   const plotX = offsetX + margins.left;
   const plotY = offsetY + margins.top;
-  const minX = axisTransform(panel.xAxis.min, panel.xAxis);
-  const maxX = axisTransform(panel.xAxis.max, panel.xAxis);
-  const minY = axisTransform(panel.yAxis.min, panel.yAxis);
-  const maxY = axisTransform(panel.yAxis.max, panel.yAxis);
+  let xAxis = panel.xAxis;
+  let yAxis = panel.yAxis;
+  if (panel.projection === "polar") {
+    const aspect = plotWidth / plotHeight;
+    const xCenter = (xAxis.min + xAxis.max) / 2;
+    const yCenter = (yAxis.min + yAxis.max) / 2;
+    let xSpan = xAxis.max - xAxis.min;
+    let ySpan = yAxis.max - yAxis.min;
+    if (xSpan / ySpan > aspect) ySpan = xSpan / aspect;
+    else xSpan = ySpan * aspect;
+    xAxis = { ...xAxis, min: xCenter - xSpan / 2, max: xCenter + xSpan / 2 };
+    yAxis = { ...yAxis, min: yCenter - ySpan / 2, max: yCenter + ySpan / 2 };
+  }
+  const minX = axisTransform(xAxis.min, xAxis);
+  const maxX = axisTransform(xAxis.max, xAxis);
+  const minY = axisTransform(yAxis.min, yAxis);
+  const maxY = axisTransform(yAxis.max, yAxis);
   if (![minX, maxX, minY, maxY].every(Number.isFinite)) {
     throw new Error(`Panel ${panel.id} has an invalid axis range.`);
   }
   const map = (point: { x: number; y: number }) => {
-    const x = axisTransform(point.x, panel.xAxis);
-    const y = axisTransform(point.y, panel.yAxis);
+    const x = axisTransform(point.x, xAxis);
+    const y = axisTransform(point.y, yAxis);
     return {
       x: plotX + ((x - minX) / (maxX - minX)) * plotWidth,
       y: plotY + plotHeight - ((y - minY) / (maxY - minY)) * plotHeight,
@@ -775,57 +933,157 @@ function renderPanel(
   const output: string[] = [
     `<defs><clipPath id="${clipId}"><rect x="${safeNumber(plotX)}" y="${safeNumber(plotY)}" width="${safeNumber(plotWidth)}" height="${safeNumber(plotHeight)}"/></clipPath></defs>`,
   ];
-  const xTicks = tickValues(panel.xAxis, Math.max(2, Math.floor(plotWidth / 86)));
-  const yTicks = tickValues(panel.yAxis, Math.max(2, Math.floor(plotHeight / 62)));
   output.push(`<rect x="${safeNumber(plotX)}" y="${safeNumber(plotY)}" width="${safeNumber(plotWidth)}" height="${safeNumber(plotHeight)}" fill="${theme.background}"/>`);
-  if (showGrid) {
+  if (panel.projection === "polar") {
+    const center = map({ x: 0, y: 0 });
+    const radius = Math.max(0, Math.min(-xAxis.min, xAxis.max, -yAxis.min, yAxis.max));
+    const pixelsPerUnit = plotWidth / (xAxis.max - xAxis.min);
+    const radiusPixels = radius * pixelsPerUnit;
+    const radialStep = niceStep(radius / 5);
+    if (showGrid) {
+      for (let value = radialStep; value <= radius + radialStep * 1e-8; value += radialStep) {
+        const r = value * pixelsPerUnit;
+        output.push(`<circle cx="${safeNumber(center.x)}" cy="${safeNumber(center.y)}" r="${safeNumber(r)}" fill="none" stroke="${theme.grid}" stroke-width="1"/>`);
+        output.push(`<text x="${safeNumber(center.x + 4)}" y="${safeNumber(center.y - r + 12)}" fill="${theme.text}" font-family="Helvetica, Arial, sans-serif" font-size="10">${escapeXml(formatTick(value))}</text>`);
+      }
+      for (let angle = 0; angle < 360; angle += 30) {
+        const radians = angle * Math.PI / 180;
+        const x = center.x + Math.cos(radians) * radiusPixels;
+        const y = center.y - Math.sin(radians) * radiusPixels;
+        output.push(`<path d="M${safeNumber(center.x)} ${safeNumber(center.y)}L${safeNumber(x)} ${safeNumber(y)}" stroke="${theme.grid}" stroke-width="1"/>`);
+        output.push(`<text x="${safeNumber(x + Math.cos(radians) * 4)}" y="${safeNumber(y - Math.sin(radians) * 4)}" fill="${theme.text}" font-family="Helvetica, Arial, sans-serif" font-size="10" text-anchor="middle">${angle}°</text>`);
+      }
+    }
+    if (showAxes) {
+      for (const angle of [0, 90]) {
+        const radians = angle * Math.PI / 180;
+        const x = center.x + Math.cos(radians) * radiusPixels;
+        const y = center.y - Math.sin(radians) * radiusPixels;
+        output.push(`<path d="M${safeNumber(center.x)} ${safeNumber(center.y)}L${safeNumber(x)} ${safeNumber(y)}" stroke="${theme.axis}" stroke-width="1.3"/>`);
+      }
+    }
+  } else {
+    const xTicks = tickValues(xAxis, Math.max(2, Math.floor(plotWidth / 86)));
+    const yTicks = tickValues(yAxis, Math.max(2, Math.floor(plotHeight / 62)));
+    const xMinorTicks = minorTickValues(xAxis, xTicks);
+    const yMinorTicks = minorTickValues(yAxis, yTicks);
+    if (showGrid) {
+      for (const tick of xTicks) {
+        const point = map({ x: tick, y: yAxis.min });
+        output.push(`<path d="M${safeNumber(point.x)} ${safeNumber(plotY)}V${safeNumber(plotY + plotHeight)}" stroke="${theme.grid}" stroke-width="1"/>`);
+      }
+      for (const tick of yTicks) {
+        const point = map({ x: xAxis.min, y: tick });
+        output.push(`<path d="M${safeNumber(plotX)} ${safeNumber(point.y)}H${safeNumber(plotX + plotWidth)}" stroke="${theme.grid}" stroke-width="1"/>`);
+      }
+    }
     for (const tick of xTicks) {
-      const point = map({ x: tick, y: panel.yAxis.min });
-      output.push(`<path d="M${safeNumber(point.x)} ${safeNumber(plotY)}V${safeNumber(plotY + plotHeight)}" stroke="${theme.grid}" stroke-width="1"/>`);
+      const point = map({ x: tick, y: yAxis.min });
+      output.push(`<text x="${safeNumber(point.x + 4)}" y="${safeNumber(plotY + plotHeight - 4)}" fill="${theme.text}" font-family="Helvetica, Arial, sans-serif" font-size="11">${escapeXml(formatTick(tick, xAxis))}</text>`);
     }
     for (const tick of yTicks) {
-      const point = map({ x: panel.xAxis.min, y: tick });
-      output.push(`<path d="M${safeNumber(plotX)} ${safeNumber(point.y)}H${safeNumber(plotX + plotWidth)}" stroke="${theme.grid}" stroke-width="1"/>`);
+      const point = map({ x: xAxis.min, y: tick });
+      output.push(`<text x="${safeNumber(plotX - 7)}" y="${safeNumber(point.y + 4)}" fill="${theme.text}" font-family="Helvetica, Arial, sans-serif" font-size="11" text-anchor="end">${escapeXml(formatTick(tick, yAxis))}</text>`);
     }
-  }
-  for (const tick of xTicks) {
-    const point = map({ x: tick, y: panel.yAxis.min });
-    output.push(`<text x="${safeNumber(point.x + 4)}" y="${safeNumber(plotY + plotHeight - 4)}" fill="${theme.text}" font-family="Helvetica, Arial, sans-serif" font-size="11">${escapeXml(formatTick(tick))}</text>`);
-  }
-  for (const tick of yTicks) {
-    const point = map({ x: panel.xAxis.min, y: tick });
-    output.push(`<text x="${safeNumber(plotX - 7)}" y="${safeNumber(point.y + 4)}" fill="${theme.text}" font-family="Helvetica, Arial, sans-serif" font-size="11" text-anchor="end">${escapeXml(formatTick(tick))}</text>`);
-  }
-  if (showAxes) {
-    if (panel.xAxis.min <= 0 && panel.xAxis.max >= 0) {
-      const axis = map({ x: 0, y: 0 });
-      output.push(`<path d="M${safeNumber(axis.x)} ${safeNumber(plotY)}V${safeNumber(plotY + plotHeight)}" stroke="${theme.axis}" stroke-width="1.3"/>`);
+    if (xMinorTicks.length > 0) {
+      for (const tick of xMinorTicks) {
+        const x = map({ x: tick, y: yAxis.min }).x;
+        output.push(`<path d="M${safeNumber(x)} ${safeNumber(plotY + plotHeight)}V${safeNumber(plotY + plotHeight - 2)}" stroke="${theme.axis}" stroke-width="0.5"/>`);
+      }
     }
-    if (panel.yAxis.min <= 0 && panel.yAxis.max >= 0) {
-      const axis = map({ x: 0, y: 0 });
-      output.push(`<path d="M${safeNumber(plotX)} ${safeNumber(axis.y)}H${safeNumber(plotX + plotWidth)}" stroke="${theme.axis}" stroke-width="1.3"/>`);
+    if (yMinorTicks.length > 0) {
+      for (const tick of yMinorTicks) {
+        const y = map({ x: xAxis.min, y: tick }).y;
+        output.push(`<path d="M${safeNumber(plotX)} ${safeNumber(y)}H${safeNumber(plotX + 2)}" stroke="${theme.axis}" stroke-width="0.5"/>`);
+      }
     }
-  }
-  if (tickDirection !== "none") {
-    const tickSize = 4;
-    const horizontalAxisY = showAxes && panel.yAxis.min <= 0 && panel.yAxis.max >= 0
-      ? map({ x: 0, y: 0 }).y
-      : plotY + plotHeight;
-    const verticalAxisX = showAxes && panel.xAxis.min <= 0 && panel.xAxis.max >= 0
-      ? map({ x: 0, y: 0 }).x
-      : plotX;
-    const inside = tickDirection === "inside";
-    for (const tick of xTicks) {
-      if (tick === 0) continue;
-      const x = map({ x: tick, y: panel.yAxis.min }).x;
-      const edgeY = inside ? horizontalAxisY - tickSize : horizontalAxisY + tickSize;
-      output.push(`<path d="M${safeNumber(x)} ${safeNumber(horizontalAxisY)}V${safeNumber(edgeY)}" stroke="${theme.axis}" stroke-width="1"/>`);
+    if (showAxes) {
+      if (xAxis.min <= 0 && xAxis.max >= 0) {
+        const axis = map({ x: 0, y: 0 });
+        output.push(`<path d="M${safeNumber(axis.x)} ${safeNumber(plotY)}V${safeNumber(plotY + plotHeight)}" stroke="${theme.axis}" stroke-width="1.3"/>`);
+      }
+      if (yAxis.min <= 0 && yAxis.max >= 0) {
+        const axis = map({ x: 0, y: 0 });
+        output.push(`<path d="M${safeNumber(plotX)} ${safeNumber(axis.y)}H${safeNumber(plotX + plotWidth)}" stroke="${theme.axis}" stroke-width="1.3"/>`);
+      }
     }
-    for (const tick of yTicks) {
-      if (tick === 0) continue;
-      const y = map({ x: panel.xAxis.min, y: tick }).y;
-      const edgeX = inside ? verticalAxisX + tickSize : verticalAxisX - tickSize;
-      output.push(`<path d="M${safeNumber(verticalAxisX)} ${safeNumber(y)}H${safeNumber(edgeX)}" stroke="${theme.axis}" stroke-width="1"/>`);
+    if (tickDirection !== "none") {
+      const tickSize = 4;
+      const horizontalAxisY = showAxes && yAxis.min <= 0 && yAxis.max >= 0
+        ? map({ x: 0, y: 0 }).y
+        : plotY + plotHeight;
+      const verticalAxisX = showAxes && xAxis.min <= 0 && xAxis.max >= 0
+        ? map({ x: 0, y: 0 }).x
+        : plotX;
+      const inside = tickDirection === "inside";
+      for (const tick of xTicks) {
+        if (tick === 0) continue;
+        const x = map({ x: tick, y: yAxis.min }).x;
+        const edgeY = inside ? horizontalAxisY - tickSize : horizontalAxisY + tickSize;
+        output.push(`<path d="M${safeNumber(x)} ${safeNumber(horizontalAxisY)}V${safeNumber(edgeY)}" stroke="${theme.axis}" stroke-width="1"/>`);
+      }
+      for (const tick of yTicks) {
+        if (tick === 0) continue;
+        const y = map({ x: xAxis.min, y: tick }).y;
+        const edgeX = inside ? verticalAxisX + tickSize : verticalAxisX - tickSize;
+        output.push(`<path d="M${safeNumber(verticalAxisX)} ${safeNumber(y)}H${safeNumber(edgeX)}" stroke="${theme.axis}" stroke-width="1"/>`);
+      }
+      if (xMinorTicks.length > 0) {
+        const minorTickSize = 2;
+        const horizontalAxisY = showAxes && yAxis.min <= 0 && yAxis.max >= 0
+          ? map({ x: 0, y: 0 }).y
+          : plotY + plotHeight;
+        for (const tick of xMinorTicks) {
+          if (tick === 0) continue;
+          const x = map({ x: tick, y: yAxis.min }).x;
+          const edgeY = inside ? horizontalAxisY - minorTickSize : horizontalAxisY + minorTickSize;
+          output.push(`<path d="M${safeNumber(x)} ${safeNumber(horizontalAxisY)}V${safeNumber(edgeY)}" stroke="${theme.axis}" stroke-width="0.5"/>`);
+        }
+      }
+      if (yMinorTicks.length > 0) {
+        const minorTickSize = 2;
+        const verticalAxisX = showAxes && xAxis.min <= 0 && xAxis.max >= 0
+          ? map({ x: 0, y: 0 }).x
+          : plotX;
+        for (const tick of yMinorTicks) {
+          if (tick === 0) continue;
+          const y = map({ x: xAxis.min, y: tick }).y;
+          const edgeX = inside ? verticalAxisX + minorTickSize : verticalAxisX - minorTickSize;
+          output.push(`<path d="M${safeNumber(verticalAxisX)} ${safeNumber(y)}H${safeNumber(edgeX)}" stroke="${theme.axis}" stroke-width="0.5"/>`);
+        }
+      }
+    }
+    if (panel.spines && panel.spines.length > 0) {
+      for (const spine of panel.spines) {
+        if (!spine.visible) continue;
+        const style = spine.style ?? { color: theme.axis, width: 1, dash: "SOLID" };
+        const dash = dashArray(style);
+        let x1: number, y1: number, x2: number, y2: number;
+        switch (spine.side) {
+          case "bottom":
+            y1 = y2 = map({ x: 0, y: yAxis.min }).y;
+            x1 = map({ x: xAxis.min, y: 0 }).x;
+            x2 = map({ x: xAxis.max, y: 0 }).x;
+            break;
+          case "top":
+            y1 = y2 = map({ x: 0, y: yAxis.max }).y;
+            x1 = map({ x: xAxis.min, y: 0 }).x;
+            x2 = map({ x: xAxis.max, y: 0 }).x;
+            break;
+          case "left":
+            x1 = x2 = map({ x: xAxis.min, y: 0 }).x;
+            y1 = map({ x: 0, y: yAxis.min }).y;
+            y2 = map({ x: 0, y: yAxis.max }).y;
+            break;
+          case "right":
+            x1 = x2 = map({ x: xAxis.max, y: 0 }).x;
+            y1 = map({ x: 0, y: yAxis.min }).y;
+            y2 = map({ x: 0, y: yAxis.max }).y;
+            break;
+        }
+        const dashAttr = dash ? ` stroke-dasharray="${dash}"` : "";
+        output.push(`<path d="M${safeNumber(x1)} ${safeNumber(y1)}L${safeNumber(x2)} ${safeNumber(y2)}" stroke="${escapeXml(style.color)}" stroke-width="${safeNumber(style.width)}"${dashAttr}/>`);
+      }
     }
   }
   if (showFrame) {
@@ -833,7 +1091,7 @@ function renderPanel(
   }
   output.push(`<g clip-path="url(#${clipId})">`);
   for (const primitive of panel.primitives) {
-    output.push(renderPrimitive(primitive, map, plotWidth, plotHeight));
+    output.push(renderPrimitive(primitive, map, plotWidth, plotHeight, darkGraph));
   }
   output.push("</g>");
   if (panel.xAxis.label) {
@@ -848,6 +1106,7 @@ function renderPanel(
       plotX + plotWidth - Math.min(180, Math.max(92, ...legend.map((item) => item.label.length * 6.4 + 42))) - 8,
       plotY + 8,
       theme,
+      darkGraph,
     ));
   }
   if (colorbar) {
@@ -857,6 +1116,7 @@ function renderPanel(
       plotY + plotHeight - 106,
       theme,
       id,
+      darkGraph,
     ));
   }
   return output.join("");
@@ -865,7 +1125,9 @@ function renderPanel(
 export function renderFigureSvg(figure: FigureDocument): string {
   validateFigure(figure);
   const { widthMm, heightMm } = figure.size;
-  const theme = getFigureThemeColors(figure.theme ?? "paper");
+  const figureTheme = figure.theme ?? "paper";
+  const theme = getFigureThemeColors(figureTheme);
+  const darkGraph = figureTheme === "night";
   const width = widthMm * PX_PER_MM;
   const height = heightMm * PX_PER_MM;
   const columns = figure.layout.columns;
@@ -885,6 +1147,7 @@ export function renderFigureSvg(figure: FigureDocument): string {
       figure.tickDirection ?? "none",
       index === 0 && figure.showLegend ? figure.legend : undefined,
       index === 0 ? figure.colorbar : undefined,
+      darkGraph,
       column * (cellWidth + gap),
       row * (cellHeight + gap),
       cellWidth,

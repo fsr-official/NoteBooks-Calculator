@@ -17,6 +17,8 @@ or its DSL compiler.
   animations as GIF.
 - Plot statistical and gridded data, with features and mode limits described
   below.
+- Use a system-aware light or dark interface, with a saved manual preference
+  independent of the graph and export theme.
 
 The `desmos/` and `mathquill/` directories are research material, not runtime
 dependencies of the calculator.
@@ -42,8 +44,8 @@ pnpm run dev
 ```
 
 The development command builds the WebAssembly engine, then starts Vite on
-localhost. Open the printed URL. The page starts with `sin(x)`; add
-expressions, edit them in MathLive, drag to pan, scroll or pinch to zoom, and
+localhost. Open the printed URL. The page starts with an empty expression row;
+enter an expression to plot it. Drag to pan, scroll or pinch to zoom, and
 select **Home** to reset the view.
 
 To test on a phone connected to the same trusted Wi-Fi/LAN:
@@ -57,6 +59,19 @@ interface. Open the URL printed by Vite on a device with access to that LAN or
 tailnet. Set `LAN_HOST` to the desired interface when the machine has multiple
 network interfaces. The dev server is unauthenticated; keep it on a trusted
 network and do not port-forward it to the internet.
+
+For Tailscale, the dedicated command discovers this device's Tailscale IPv4
+address and binds only to that interface:
+
+```sh
+pnpm run dev:tailnet
+```
+
+Open the printed address on a device in the same tailnet. For a built,
+read-only version, run `pnpm run build` and then `pnpm run preview:tailnet`.
+Both commands require the Tailscale CLI to be installed and connected. The
+servers are unauthenticated, so use tailnet access controls to limit who can
+reach them; neither command binds to all network interfaces.
 
 Use the **3D** control above the graph to switch to the native Three.js plot.
 MathLive expressions such as `z=x^2+y^2` render as surfaces; ordinary 2D
@@ -80,8 +95,34 @@ are parsed from their LaTeX form. Both `x=cos y` and `cos y` plot a vertical
 function of `y`; `y=cos x` and `cos x` plot a horizontal function of `x`.
 Free variables in MathLive expressions create sliders, so `y=a\sin(x)` and
 `y=a\sin(fx)` expose `a` and `f` as adjustable parameters. They start at `1`
-with a `-10` to `10` range. Unsupported or incomplete expressions show an
-error instead of being evaluated as JavaScript.
+with a `-10` to `10` range and `0.1` step; edit these bounds and step under the
+slider. Use **Play** to loop a slider continuously and choose a playback speed
+from `0.5×` to `4×`. DSL sliders take their bounds and step from the
+`slider=(min,max[,step])` attribute.
+
+The evaluator also supports bounded list literals (`[1,2,3]`), inclusive
+`range(start,end[,step])`, one-based indexing (`list[2]` or `nth(list,2)`),
+and `sum`, `product`, `mean`, `median`, population `stdev`, and `count`
+reducers. Reducers accept lists and ranges; list construction and ranges are
+capped at 4,096 values. The unambiguous dot-call forms include
+`[1,2,3].mean()`. Regression helpers `slope(xs,ys)`, `intercept(xs,ys)`, and
+`r2(xs,ys)` require equal-length lists with at least two finite pairs.
+
+`normalpdf/cdf(x,mean,sd)`, `binomialpdf/cdf(k,n,p)`, and
+`uniformpdf/cdf(x,lower,upper)` provide common distribution calculations;
+binomial trials are capped at 1,024. `percentof(20,50)` returns 10, and a
+postfix `%` converts a value to its fractional form. Trigonometric inputs can
+carry an explicit LaTeX degree suffix such as `30^{\circ}` regardless of the
+selected DSL degree mode. `random(seed)` and `normalrandom(seed)` are
+deterministic for a given finite seed, so a saved expression reproduces its
+values.
+
+In 2D MathLive mode, `Ans` samples the preceding visible expression row at
+matching sample positions and can be used to build a dependent curve. The
+preceding row must be a valid visible curve using the same independent axis;
+hidden rows do not replace it. `Ans` is not a slider and is not supported in 3D
+or DSL rows. Derivative notation remains unsupported; the calculator does not
+silently substitute a numerical approximation for symbolic differentiation.
 
 ## Desmos DSL prototype
 
@@ -91,6 +132,18 @@ WASM. The complete 2D syntax and native-renderer support status are tracked in
 `@id [attributes]: LaTeX` syntax and renders explicit functions and fixed
 points. Supported styling includes named colors and hexadecimal `#rrggbb`
 colors, visibility, line and point styles, opacity, labels, and point sizes.
+The local CodeMirror editor loads when DSL mode opens and provides line
+numbers, syntax highlighting, completions, and compiler diagnostics with
+line-specific guidance. Use **Syntax help and examples** to insert a starter
+construct at the editor cursor. Entering DSL mode converts the current
+MathLive expressions instead of replacing them with a demo. Switching back
+converts supported curves, styles, sliders, bounds, and themes. DSL-only
+directives and imported data are not discarded: unsupported DSL content stays
+in the preserved source, and imported tables remain available in Expressions
+mode. If MathLive expressions change before switching back, the previous DSL
+draft is retained as comments and conversion limitations are reported.
+Focusing the trailing blank MathLive field adds another row; drag rows or use
+the Up/Down keys on their order controls to rearrange them.
 For example:
 
 ```text
@@ -156,6 +209,12 @@ behavior.
 Choose the **Paper**, **Night**, or **Monochrome** theme for the graph field,
 grid, axes, and labels. The same theme is carried into SVG/PDF output. DSL
 graphs can set `%settings theme=paper|night|monochrome`.
+The interface appearance control in the top bar is separate: it follows the
+operating-system preference until changed, then saves that choice locally.
+In dark interface mode, the graph and its SVG/PDF/GIF output automatically use
+the Night background and lighten expression, data, and colormap colors while
+preserving their hue. Stored source colors and the selected figure theme remain
+unchanged and return when the interface is switched back to light mode.
 Use the **Grid** and **Axes** checkboxes to hide or restore the grid and
 origin-axis lines in both the live graph and vector exports. **Frame** toggles
 the plot border; **Tick direction** places ticks inside or outside the frame.
@@ -180,9 +239,11 @@ change vector dimensions or text size; it will apply only if rasterized content
 is introduced later. The versioned figure model in `src/figure.ts` represents
 the dimensions, panels, and their axis ranges/scales.
 
-Use **Animate** in the expression panel to export a slider sweep as a GIF.
-Choose a slider, frame count (2–60), and frame delay (20–1000 ms); the export
-uses the slider's full range and restores its previous value when finished.
+Use **Play** beside a slider for live looping, or **Animate** in the expression
+panel to export a slider sweep as a GIF. Choose a slider, frame count (2–60),
+and frame delay (20–1000 ms); the export uses the slider's configured range and
+restores its previous value when finished. Graph specifications preserve
+expression slider bounds and step along with their current values.
 GIF frames are captured from the live 2D plot at up to 960 × 720 pixels and
 the output is capped at 20 MB. GIF encoding is local and uses the MIT-licensed
 `gifenc` package. Animation export is disabled in 3D mode.
@@ -204,7 +265,7 @@ Use **Import data** to load CSV files or numeric NumPy `.npy` arrays in the
 browser. Files are limited to 10 MB, CSV input to 100,000 rows and 128 columns,
 and NumPy arrays to 1,000,000 cells. CSV requires unique headers; numeric
 columns are offered for X/Y mapping, blank cells become gaps, and text columns
-are listed as skipped. NumPy input accepts one- or two-dimensional arrays,
+are available as category labels. NumPy input accepts one- or two-dimensional arrays,
 32/64-bit floats and integers up to 32 bits; object arrays, Fortran order, and
 other dtypes are rejected. Imported values stay local. Choose marker
 visibility, shape, and size for imported series. For large data sets, markers
@@ -213,29 +274,66 @@ are omitted above 10,000 samples while the line remains plotted. The
 Cividis; the optional colorbar is included in SVG/PDF output. This colors
 markers only, leaving the series line color unchanged.
 
-The imported-data **Plot** menu also offers histograms, Tukey box plots, and
-Gaussian-kernel violin plots, plus hexbin density for paired X/Y data. They
-summarize the selected Y values; box and violin plots use the median X value as
-their category position, while histograms ignore X and bin Y values
-automatically (Sturges' rule, capped at 80 bins). Hexbin color encodes X/Y
-point count and can show a colorbar. Statistical plots are limited to 100,000
-samples and are available in 2D only.
+The imported-data **Plot** menu offers single-series, grouped, and stacked
+bars; pie and donut charts; fill-between regions; histograms; Tukey box plots;
+Gaussian-kernel violin plots; hexbin density; error bands; confidence
+ellipses; heatmaps; pcolormesh; triangulated contours; and spectrograms. Bars
+use distinct numeric X
+positions, can use text-column categories as labels, extend from zero, and
+require linear axes. Grouped and stacked bars compare two Y columns; missing Y
+values are treated as zero and missing X positions are skipped. Pie and donut
+charts use non-negative Y values, support 2–32 slices, and label slices from a
+text column or their X values. Fill-between uses two Y columns at strictly
+increasing X positions; missing samples create gaps, and crossings are split
+so the filled polygons do not self-intersect. Histograms ignore X and bin Y
+values automatically (Sturges' rule, capped at 80 shared bins). Histogram
+controls support non-negative weights, an optional comparison Y2 column,
+cumulative counts, and per-series density normalization; missing weights skip
+that row, while negative or all-zero weights are rejected. Box and violin plots
+use the median X value as their category position; hexbin color encodes X/Y
+point count and can show a colorbar. Chart descriptions and validation errors
+are announced through the imported-data status region. Statistical plots are
+limited to 100,000 samples and are available in 2D only.
+
+An **Error band** uses Y2 as a non-negative symmetric half-width and shades
+`Y ± Y2` across distinct X positions. A **Confidence ellipse** draws an
+estimated bivariate-normal coverage contour at 90%, 95%, or 99%; it requires
+variation in both X and Y. The data panel also reports bounded descriptive
+statistics and Pearson correlation for paired plots where the axes represent
+the original X/Y measurements. These summaries are descriptive, not an
+inferential test.
 
 For gridded measurements, **Filled contours** maps a selected Z column onto
 X/Y with eight color bands; **Vector arrows** and **Streamlines** use selected
 U/V columns. These plots require a complete rectilinear grid with each X/Y
 coordinate exactly once and 2–24 distinct values per axis (at most 576
 samples). Missing cells, duplicate coordinates, and non-linear axes are
-rejected with an explanation. Contours can show a Z-value colorbar. Field plots
-are 2D-only; streamlines use bounded integration, and vector arrows are scaled
-to the grid spacing.
+rejected with an explanation. **Heatmap** treats each Z value as centered on
+its X/Y sample and infers cell edges from neighboring coordinates;
+**Pcolormesh** treats X/Y samples as vertices and colors each quadrilateral by
+the mean of its four Z corners. **Triangulated contours** accept up to 1,000
+scattered, distinct, non-collinear X/Y/Z samples and interpolate within a
+Delaunay triangulation; they do not extrapolate beyond its convex hull. These
+scalar fields share the selected perceptually uniform colormap and optional
+colorbar and remain vector geometry in SVG/PDF output.
+
+**Spectrogram** computes a Hann-window short-time Fourier transform locally.
+Its time column must contain 192–8,192 strictly increasing, evenly spaced
+samples; the fixed 128-sample window advances by 64 samples, and color encodes
+single-sided magnitude in decibels. Structured image and vector fields are
+limited to 24 positions per axis; spectrogram output is limited to 20,000
+cells. Scalar-field, vector, and spectrogram plots require linear axes and are
+2D-only. Streamlines use bounded integration, and vector arrows are scaled to
+the grid spacing.
 
 The same menu includes coordinate plots: **Polar** treats X as an angle in
-radians and Y as a non-negative radius, then plots the converted Cartesian
-points. **Ternary** uses three distinct non-negative columns (X=A, Y=B, C=third
-column), normalizes each row to an equilateral triangle, and draws a reference
-grid. Rows with missing values are skipped and reported; invalid negative or
-zero-sum ternary samples are rejected. Ternary mode uses a fixed linear view.
+radians and Y as a non-negative radius, draws data on a circular polar grid,
+and labels angular spokes in degrees. Its linear axes preserve equal scale, so
+the grid remains circular while resizing or exporting. **Ternary** uses three
+distinct non-negative columns (X=A, Y=B, C=third column), normalizes each row
+to an equilateral triangle, and draws a reference grid. Rows with missing
+values are skipped and reported; invalid negative or zero-sum ternary samples
+are rejected. Ternary and polar views use fixed linear axes.
 
 PDF conversion uses `svg2pdf.js` and jsPDF locally in the browser. Text is
 exported as text using PDF's standard Helvetica family, not embedded fonts;

@@ -1,6 +1,7 @@
 import type { Viewport, ViewportScales } from "./viewport";
 import type {
   DslDiagnostic,
+  DslSourceCompileResult,
   NativeGraphDocument,
   NativeGraphSettings,
   NativeTableSeries,
@@ -26,7 +27,17 @@ import {
   type FigureTickDirection,
 } from "./figure";
 import {
+  buildFillBetweenPlot,
+  buildHeatmapPlot,
+  buildConfidenceEllipse,
+  buildErrorBandPlot,
+  buildHistogramPlot,
+  buildGroupedBarPlot,
+  buildPiePlot,
+  buildPcolormeshPlot,
+  buildSpectrogramPlot,
   buildContourfPlot,
+  buildTriContourfPlot,
   buildQuiverPlot,
   buildStatisticalPlot,
   buildStreamPlot,
@@ -39,7 +50,71 @@ import {
   getColorMapColor,
   type ColorMapName,
 } from "./color-maps";
+import { lightenGraphColor } from "./graph-colors";
 import { shouldUseDocumentBoundsForDslSampling } from "./dsl-sampling";
+
+function formatTick(value: number, options?: {
+  tickFormatter?: "auto" | "scientific" | "fixed";
+  tickPrecision?: number;
+}): string {
+  if (options?.tickFormatter) {
+    if (options.tickFormatter === "scientific") {
+      return value.toExponential(options.tickPrecision ?? 2);
+    }
+    if (options.tickFormatter === "fixed") {
+      return value.toFixed(options.tickPrecision ?? 2);
+    }
+  }
+  if (Math.abs(value) < 1e-10) return "0";
+  if (Math.abs(value) >= 1e6 || Math.abs(value) < 1e-4) return value.toExponential(1);
+  return Number(value.toPrecision(4)).toString();
+}
+
+function getTickPositions(
+  viewportMin: number,
+  viewportMax: number,
+  options: { tickPositions?: number[] },
+  targetCount: number
+): number[] {
+  if (options.tickPositions && options.tickPositions.length > 0) {
+    return options.tickPositions.filter(
+      (t) => Number.isFinite(t) && t >= viewportMin && t <= viewportMax
+    );
+  }
+  const range = viewportMax - viewportMin;
+  if (!Number.isFinite(range) || range <= 0) return [];
+  const power = 10 ** Math.floor(Math.log10(range / targetCount));
+  const fraction = (range / targetCount) / power;
+  const multiplier = fraction <= 1 ? 1 : fraction <= 2 ? 2 : fraction <= 5 ? 5 : 10;
+  const step = multiplier * power;
+  const positions: number[] = [];
+  const first = Math.ceil(viewportMin / step) * step;
+  for (let value = first; value <= viewportMax + step * 1e-8 && positions.length < 500; value += step) {
+    positions.push(value);
+  }
+  return positions;
+}
+
+function getMinorTickPositions(
+  majorTicks: number[],
+  viewportMin: number,
+  viewportMax: number,
+  minorTickCount: number
+): number[] {
+  if (majorTicks.length < 2 || minorTickCount < 1) return [];
+  const minors: number[] = [];
+  for (let i = 0; i < majorTicks.length - 1; i++) {
+    const start = majorTicks[i];
+    const end = majorTicks[i + 1];
+    for (let j = 1; j <= minorTickCount; j++) {
+      const minor = start + (end - start) * j / (minorTickCount + 1);
+      if (minor > viewportMin && minor < viewportMax) {
+        minors.push(minor);
+      }
+    }
+  }
+  return minors;
+}
 
 export type PlotExpression = {
   id: string;
@@ -136,6 +211,13 @@ type WorkerResult = {
   graph?: NativeGraphDocument;
   dslDiagnostics?: DslDiagnostic[];
 };
+type DslCompileWorkerResult = {
+  kind: "dsl-compile-result";
+  requestId: number;
+  result?: DslSourceCompileResult;
+  fatalError?: string;
+};
+type PlotWorkerMessage = WorkerResult | DslCompileWorkerResult;
 
 const initialViewport: Viewport = { xMin: -10, xMax: 10, yMin: -6, yMax: 6 };
 const dslPalette = ["#14748a", "#c45a3d", "#8a63aa", "#4d7f58", "#bd8b28"];
@@ -156,15 +238,36 @@ function figureLegendItems(expressions: Expression[]): FigureLegendItem[] {
       expression.text === undefined,
     )
     .slice(0, MAX_LEGEND_ITEMS)
-    .map((expression) => ({
-      label: (expression.id === "imported-data"
-        ? "Imported data"
-        : expression.label?.trim() || expression.id).slice(0, 80),
-      color: expression.color,
-      width: expression.lineWidth ?? 2.5,
-      dash: expression.lineStyle ?? "SOLID",
-      marker: expression.pointStyle,
-    }));
+    .flatMap((expression): FigureLegendItem[] => {
+      const histogramSeries = expression.tableSeries?.find(
+        (series) => series.statisticalType === "HISTOGRAM" &&
+          series.histogram?.comparisonValues !== undefined,
+      );
+      if (histogramSeries?.histogram?.comparisonValues) {
+        return [
+          {
+            label: histogramSeries.yLabel.slice(0, 80),
+            color: histogramSeries.color ?? expression.color,
+            width: histogramSeries.lineWidth ?? 2.5,
+          },
+          {
+            label: (histogramSeries.histogram.comparisonLabel ?? "Comparison").slice(0, 80),
+            color: "#B85B42",
+            width: histogramSeries.lineWidth ?? 2.5,
+          },
+        ];
+      }
+      return [{
+        label: (expression.id === "imported-data"
+          ? "Imported data"
+          : expression.label?.trim() || expression.id).slice(0, 80),
+        color: expression.color,
+        width: expression.lineWidth ?? 2.5,
+        dash: expression.lineStyle ?? "SOLID",
+        marker: expression.pointStyle,
+      }];
+    })
+    .slice(0, MAX_LEGEND_ITEMS);
 }
 
 function tableColorScale(series: NativeTableSeries): TableColorScale | undefined {
@@ -212,7 +315,11 @@ function figureColorbar(expressions: Expression[]): FigureDocument["colorbar"] {
           label: "Point count",
         };
       }
-      if (series.statisticalType === "CONTOURF" && series.scalarField) {
+      if (
+        ["CONTOURF", "HEATMAP", "PCOLORMESH", "TRICONTOURF", "SPECTROGRAM"]
+          .includes(series.statisticalType ?? "") &&
+        series.scalarField
+      ) {
         const range = getScalarFieldRange(series.scalarField);
         return {
           colorMap: series.colorMap ?? "viridis",
@@ -239,6 +346,8 @@ function scientificPlotPrimitives(
   series: NativeTableSeries,
   xSpan: number,
   baseline: number,
+  ySpan: number,
+  plotAspect: number,
 ): FigurePrimitive[] {
   const style = {
     color: series.color ?? "#087C87",
@@ -247,7 +356,7 @@ function scientificPlotPrimitives(
     opacity: series.lineOpacity ?? 1,
   };
   switch (series.statisticalType) {
-    case "HISTOGRAM":
+    case "BAR":
     case "BOX":
     case "VIOLIN":
     case "HEXBIN":
@@ -258,7 +367,80 @@ function scientificPlotPrimitives(
         baseline,
         style,
         series.colorMap,
+        series.categoryLabels,
       );
+    case "HEATMAP":
+      if (!series.scalarField) throw new Error("Heatmaps require a complete scalar field.");
+      return buildHeatmapPlot(series.scalarField, style, series.colorMap);
+    case "PCOLORMESH":
+      if (!series.scalarField) throw new Error("Pcolormesh requires a complete scalar field.");
+      return buildPcolormeshPlot(series.scalarField, style, series.colorMap);
+    case "TRICONTOURF":
+      if (!series.scalarField) {
+        throw new Error("Triangulated contours require a scalar field.");
+      }
+      return buildTriContourfPlot(series.scalarField, style, series.colorMap);
+    case "SPECTROGRAM":
+      if (!series.scalarField) throw new Error("Spectrograms require a scalar field.");
+      return buildSpectrogramPlot(series.scalarField, style, series.colorMap);
+    case "HISTOGRAM": {
+      const histogram = series.histogram;
+      return buildHistogramPlot(
+        [
+          {
+            values: series.points.map((point) => point.y),
+            ...(histogram?.weights ? { weights: histogram.weights } : {}),
+            style,
+          },
+          ...(histogram?.comparisonValues
+            ? [{
+              values: histogram.comparisonValues,
+              ...(histogram.comparisonWeights
+                ? { weights: histogram.comparisonWeights }
+                : {}),
+              style: { ...style, color: "#B85B42" },
+            }]
+            : []),
+        ],
+        baseline,
+        histogram,
+      );
+    }
+    case "ERROR_BAND":
+      return buildErrorBandPlot(series.points, series.yErrors ?? [], style);
+    case "CONFIDENCE_ELLIPSE":
+      return [
+        ...buildConfidenceEllipse(
+        series.points,
+        series.confidenceLevel ?? 0.95,
+        style,
+        ),
+        ...(series.showPoints && series.points.length <= 10_000
+          ? series.points.map((point, index): FigurePrimitive => ({
+            kind: "marker",
+            id: `confidence-sample-${index}`,
+            point,
+            style: { ...style, opacity: 0.8 },
+            shape: series.pointStyle ?? "POINT",
+            size: series.pointSize ?? 6,
+          }))
+          : []),
+      ];
+    case "PIE":
+    case "DONUT":
+      return buildPiePlot(
+        series.points,
+        series.categoryLabels ?? [],
+        series.statisticalType === "DONUT",
+        xSpan,
+        ySpan,
+        plotAspect,
+        style,
+      );
+    case "GROUPED_BAR":
+    case "STACKED_BAR":
+    case "FILL_BETWEEN":
+      return [];
     case "CONTOURF":
       if (!series.scalarField) {
         throw new Error("Filled contours require a complete scalar field.");
@@ -279,6 +461,46 @@ function scientificPlotPrimitives(
   }
 }
 
+function prefixTablePrimitives(
+  primitives: FigurePrimitive[],
+  expressionId: string,
+  seriesIndex: number,
+): FigurePrimitive[] {
+  return primitives.map((primitive) => ({
+    ...primitive,
+    id: `${expressionId}-table-${seriesIndex}-${primitive.id}`,
+  }));
+}
+
+function combinedStatisticalPrimitives(
+  series: NativeTableSeries[],
+): FigurePrimitive[] {
+  const first = series[0];
+  if (first?.statisticalType === "GROUPED_BAR" || first?.statisticalType === "STACKED_BAR") {
+    return buildGroupedBarPlot(
+      series.map((item) => ({
+        points: item.points,
+        style: {
+          color: item.color ?? "#087C87",
+          width: item.lineWidth ?? 1.5,
+          opacity: item.lineOpacity ?? 1,
+        },
+      })),
+      first.statisticalType === "STACKED_BAR",
+      first.categoryLabels,
+    );
+  }
+  if (first?.statisticalType === "FILL_BETWEEN") {
+    if (!first.fillSamples) throw new Error("Fill-between plots require two Y data columns.");
+    return buildFillBetweenPlot(first.fillSamples, {
+      color: first.color ?? "#087C87",
+      width: first.lineWidth ?? 1.5,
+      opacity: first.lineOpacity ?? 1,
+    });
+  }
+  return [];
+}
+
 export class Plot {
   private readonly context: CanvasRenderingContext2D;
   private readonly worker: Worker;
@@ -289,15 +511,43 @@ export class Plot {
     | { position: [number, number, number]; target: [number, number, number] }
     | undefined;
   private viewport: Viewport = { ...initialViewport };
+  private polarMode = false;
+  private viewportBeforePolar: Viewport | undefined;
   private axisScales: ViewportScales = { x: "linear", y: "linear" };
   private figureLayout = { rows: 1, columns: 1, gapMm: 0 };
   private figureSize: { widthMm: number; heightMm: number } = { ...DEFAULT_FIGURE_SIZE };
   private figureTheme: FigureTheme = "paper";
+  private darkInterface = false;
   private showGrid = true;
   private showAxes = true;
   private showFrame = false;
   private tickDirection: FigureTickDirection = "none";
   private showLegend = false;
+  private xAxisOptions: {
+    tickPositions?: number[];
+    tickFormatter?: "auto" | "scientific" | "fixed";
+    tickPrecision?: number;
+    minorTicks?: boolean;
+    minorTickCount?: number;
+  } = {};
+  private yAxisOptions: {
+    tickPositions?: number[];
+    tickFormatter?: "auto" | "scientific" | "fixed";
+    tickPrecision?: number;
+    minorTicks?: boolean;
+    minorTickCount?: number;
+  } = {};
+  private spines: Array<{
+    side: "top" | "bottom" | "left" | "right";
+    visible: boolean;
+    position?: "data" | "axes" | "outward";
+    positionValue?: number;
+    bounds?: { min: number; max: number };
+    style?: { color: string; width: number; dash?: "SOLID" | "DASHED" | "DOTTED" };
+  }> = [];
+  private colorbarNormalization: "linear" | "log" | "symlog" | "power" = "linear";
+  private colorbarGamma = 1;
+  private colorbarExtend: "neither" | "both" | "min" | "max" = "neither";
   private settings: NativeGraphSettings = {};
   private expressions: Expression[] = [];
   private samples = new Map<string, Float64Array>();
@@ -315,10 +565,21 @@ export class Plot {
   private expressionSliderValues: Record<string, number> = {};
   private applyDslBounds = false;
   private revision = 0;
+  private dslCompileRequestId = 0;
+  private readonly dslCompileWaiters = new Map<
+    number,
+    {
+    resolve: (result: DslSourceCompileResult) => void;
+      reject: (error: Error) => void;
+    }
+  >();
   private width = 0;
   private height = 0;
   private destroyed = false;
   private pendingTimer: number | undefined;
+  private pendingSamplingFrame: number | undefined;
+  private samplingRequestInFlight = false;
+  private samplingQueued = false;
   private readonly renderWaiters = new Set<{
     resolve: () => void;
     reject: (error: Error) => void;
@@ -369,11 +630,32 @@ export class Plot {
     this.figureView.hidden = true;
     plotWrap.append(this.figureView);
     this.worker = new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
-    this.worker.addEventListener("message", (event: MessageEvent<WorkerResult>) => {
-      if (event.data.revision !== this.revision) return;
+    this.worker.addEventListener("message", (event: MessageEvent<PlotWorkerMessage>) => {
+      if ("kind" in event.data && event.data.kind === "dsl-compile-result") {
+        const waiter = this.dslCompileWaiters.get(event.data.requestId);
+        if (!waiter) return;
+        this.dslCompileWaiters.delete(event.data.requestId);
+        if (event.data.fatalError) {
+          waiter.reject(new Error(event.data.fatalError));
+        } else if (event.data.result) {
+          waiter.resolve(event.data.result);
+        } else {
+          waiter.reject(new Error("The DSL compiler returned an empty response."));
+        }
+        return;
+      }
+      if (!("revision" in event.data)) return;
+      this.samplingRequestInFlight = false;
+      const samplingQueued = this.samplingQueued;
+      this.samplingQueued = false;
+      if (event.data.revision !== this.revision) {
+        if (samplingQueued) this.requestSamples();
+        return;
+      }
       if (event.data.fatalError) {
         this.settleRenderWaiters(new Error(event.data.fatalError));
         this.onFatalError(event.data.fatalError);
+        if (samplingQueued) this.requestSamples();
         return;
       }
       if (event.data.dslMode) {
@@ -460,7 +742,8 @@ export class Plot {
         this.onDslGraph(event.data.graph);
       }
       this.draw();
-      this.settleRenderWaiters();
+      if (!samplingQueued) this.settleRenderWaiters();
+      if (samplingQueued) this.requestSamples();
     });
 
     canvas.addEventListener("pointerdown", this.onPointerDown);
@@ -489,6 +772,7 @@ export class Plot {
     this.sliderValues = {};
     this.applyDslBounds = false;
     this.expressions = expressions;
+    this.syncPolarProjection();
     this.settings = {};
     this.samples.clear();
     this.pathSamples.clear();
@@ -496,12 +780,65 @@ export class Plot {
     this.regionSamples.clear();
     this.revision += 1;
     this.draw();
-    if (this.pendingTimer !== undefined) window.clearTimeout(this.pendingTimer);
-    this.pendingTimer = window.setTimeout(() => this.requestSamples(), 55);
+    this.samplingQueued = false;
+    this.cancelPendingSampling();
+    this.pendingTimer = window.setTimeout(() => {
+      this.pendingTimer = undefined;
+      this.requestSamples();
+    }, 55);
+  }
+
+  private syncPolarProjection(): void {
+    const enabled = this.expressions.some((expression) =>
+      expression.tableSeries?.some((series) => series.coordinateType === "POLAR")
+    );
+    if (enabled && !this.polarMode) {
+      this.viewportBeforePolar = { ...this.viewport };
+      const maximumRadius = Math.max(
+        1,
+        ...this.expressions.flatMap((expression) =>
+          (expression.tableSeries ?? [])
+            .filter((series) => series.coordinateType === "POLAR")
+            .flatMap((series) => series.points.map((point) => Math.hypot(point.x, point.y)))
+        ),
+      );
+      const radius = maximumRadius * 1.1;
+      this.viewport = {
+        xMin: -radius,
+        xMax: radius,
+        yMin: -radius,
+        yMax: radius,
+      };
+    } else if (!enabled && this.polarMode && this.viewportBeforePolar) {
+      this.viewport = this.viewportBeforePolar;
+      this.viewportBeforePolar = undefined;
+    }
+    this.polarMode = enabled;
+    if (enabled && this.width > 0 && this.height > 0) {
+      this.fitPolarViewportToCanvas();
+    }
+  }
+
+  private fitPolarViewportToCanvas(): void {
+    const aspect = this.width / this.height;
+    if (!Number.isFinite(aspect) || aspect <= 0) return;
+    const centerX = (this.viewport.xMin + this.viewport.xMax) / 2;
+    const centerY = (this.viewport.yMin + this.viewport.yMax) / 2;
+    let spanX = this.viewport.xMax - this.viewport.xMin;
+    let spanY = this.viewport.yMax - this.viewport.yMin;
+    if (spanX / spanY > aspect) spanY = spanX / aspect;
+    else spanX = spanY * aspect;
+    this.viewport = {
+      xMin: centerX - spanX / 2,
+      xMax: centerX + spanX / 2,
+      yMin: centerY - spanY / 2,
+      yMax: centerY + spanY / 2,
+    };
   }
 
   setExpressionAppearance(expressions: Expression[]): void {
     this.expressions = expressions;
+    this.syncPolarProjection();
     this.draw();
   }
 
@@ -545,6 +882,13 @@ export class Plot {
     this.draw();
   }
 
+  setInterfaceTheme(dark: boolean): void {
+    if (this.darkInterface === dark) return;
+    this.darkInterface = dark;
+    this.plot3d?.setDarkMode(dark);
+    this.draw();
+  }
+
   setAxisAppearance(options: {
     showGrid: boolean;
     showAxes: boolean;
@@ -560,6 +904,51 @@ export class Plot {
     this.draw();
   }
 
+  setXAxisOptions(options: {
+    tickPositions?: number[];
+    tickFormatter?: "auto" | "scientific" | "fixed";
+    tickPrecision?: number;
+    minorTicks?: boolean;
+    minorTickCount?: number;
+  }): void {
+    this.xAxisOptions = { ...options };
+    this.draw();
+  }
+
+  setYAxisOptions(options: {
+    tickPositions?: number[];
+    tickFormatter?: "auto" | "scientific" | "fixed";
+    tickPrecision?: number;
+    minorTicks?: boolean;
+    minorTickCount?: number;
+  }): void {
+    this.yAxisOptions = { ...options };
+    this.draw();
+  }
+
+  setSpines(spines: Array<{
+    side: "top" | "bottom" | "left" | "right";
+    visible: boolean;
+    position?: "data" | "axes" | "outward";
+    positionValue?: number;
+    bounds?: { min: number; max: number };
+    style?: { color: string; width: number; dash?: "SOLID" | "DASHED" | "DOTTED" };
+  }>): void {
+    this.spines = spines;
+    this.draw();
+  }
+
+  setColorbarOptions(options: {
+    normalization?: "linear" | "log" | "symlog" | "power";
+    gamma?: number;
+    extend?: "neither" | "both" | "min" | "max";
+  }): void {
+    if (options.normalization !== undefined) this.colorbarNormalization = options.normalization;
+    if (options.gamma !== undefined) this.colorbarGamma = options.gamma;
+    if (options.extend !== undefined) this.colorbarExtend = options.extend;
+    this.draw();
+  }
+
   setDsl(
     source: string,
     options: { sliderValues?: Record<string, number>; applyBounds?: boolean } = {},
@@ -571,6 +960,7 @@ export class Plot {
     this.sliderValues = { ...options.sliderValues };
     this.applyDslBounds = options.applyBounds ?? true;
     this.expressions = [];
+    this.syncPolarProjection();
     this.settings = {};
     this.samples.clear();
     this.pathSamples.clear();
@@ -578,27 +968,30 @@ export class Plot {
     this.regionSamples.clear();
     this.revision += 1;
     this.draw();
-    if (this.pendingTimer !== undefined) window.clearTimeout(this.pendingTimer);
-    this.worker.postMessage({
-      kind: "desmos-dsl",
-      revision: this.revision,
-      source,
-      xMin: this.viewport.xMin,
-      xMax: this.viewport.xMax,
-      yMin: this.viewport.yMin,
-      yMax: this.viewport.yMax,
-      sliderValues: this.sliderValues,
-      useDocumentBounds: shouldUseDocumentBoundsForDslSampling(
-        this.applyDslBounds,
-        this.is3dMode,
-        this.axes,
-      ),
-      sampleCount: Math.min(4096, Math.max(512, Math.ceil(this.width * 1.5))),
-      is3d: this.is3dMode,
-      xLogScale: this.is3dMode && this.axes.xLogScale,
-      yLogScale: this.is3dMode && this.axes.yLogScale,
-      zLogScale: this.is3dMode && this.axes.zLogScale,
-      plane: this.plane,
+    this.cancelPendingSampling();
+    this.requestSamples();
+  }
+
+  compileDsl(source: string): Promise<DslSourceCompileResult> {
+    const requestId = ++this.dslCompileRequestId;
+    return new Promise((resolve, reject) => {
+      this.dslCompileWaiters.set(requestId, { resolve, reject });
+      try {
+        this.worker.postMessage({
+          kind: "compile-dsl",
+          requestId,
+          source,
+          is3d: this.is3dMode,
+          plane: this.plane,
+          xLogScale: this.axes.xLogScale,
+          yLogScale: this.axes.yLogScale,
+          zLogScale: this.axes.zLogScale,
+          sliderValues: this.sliderValues,
+        });
+      } catch (error) {
+        this.dslCompileWaiters.delete(requestId);
+        reject(error instanceof Error ? error : new Error("The DSL compile request failed."));
+      }
     });
   }
 
@@ -632,6 +1025,7 @@ export class Plot {
     const { Plot3D } = await import("./plot3d");
     if (!this.destroyed && this.is3dMode && !this.plot3d) {
       this.plot3d = new Plot3D(this.threeContainer);
+      this.plot3d.setDarkMode(this.darkInterface);
     }
   }
 
@@ -775,6 +1169,7 @@ export class Plot {
       yMin: positiveYRange ? 0.1 : initialViewport.yMin,
       yMax: positiveYRange ? 10 : initialViewport.yMax,
     };
+    if (this.polarMode && !this.is3dMode) this.fitPolarViewportToCanvas();
     if (this.is3dMode) this.plot3d?.resetView();
     this.draw();
     this.requestSamples();
@@ -791,6 +1186,7 @@ export class Plot {
       throw new Error("Viewport bounds must be finite and increasing for the selected axis scales.");
     }
     this.viewport = { ...bounds };
+    if (this.polarMode && !this.is3dMode) this.fitPolarViewportToCanvas();
     this.draw();
     this.requestSamples();
   }
@@ -866,15 +1262,28 @@ export class Plot {
       if (!expression.visible || expression.variableName || expression.text !== undefined) continue;
       const style = styleFor(expression);
       if (expression.tableSeries) {
-        expression.tableSeries.forEach((series, seriesIndex) => {
+        const firstType = expression.tableSeries[0]?.statisticalType;
+        if (
+          firstType === "GROUPED_BAR" ||
+          firstType === "STACKED_BAR" ||
+          firstType === "FILL_BETWEEN"
+        ) {
+          primitives.push(...prefixTablePrimitives(
+            combinedStatisticalPrimitives(expression.tableSeries),
+            expression.id,
+            0,
+          ));
+        } else expression.tableSeries.forEach((series, seriesIndex) => {
           if (!series.visible) return;
           const color = series.color ?? expression.color;
           if (series.statisticalType) {
-            primitives.push(...scientificPlotPrimitives(
+            primitives.push(...prefixTablePrimitives(scientificPlotPrimitives(
               { ...series, color },
               this.viewport.xMax - this.viewport.xMin,
               this.axisScales.y === "log" ? this.viewport.yMin : 0,
-            ));
+              this.viewport.yMax - this.viewport.yMin,
+              this.figureSize.widthMm / this.figureSize.heightMm,
+            ), expression.id, seriesIndex));
             return;
           }
           const colorScale = tableColorScale(series);
@@ -1093,7 +1502,14 @@ export class Plot {
       tickDirection: this.tickDirection,
       showLegend: this.showLegend,
       legend: figureLegendItems(this.expressions),
-      colorbar: figureColorbar(this.expressions),
+      colorbar: figureColorbar(this.expressions)
+        ? {
+            ...figureColorbar(this.expressions)!,
+            normalization: this.colorbarNormalization,
+            gamma: this.colorbarGamma,
+            extend: this.colorbarExtend,
+          }
+        : undefined,
       size: { ...this.figureSize },
       layout: { ...layout },
       panels: Array.from({ length: layout.rows * layout.columns }, (_, panelIndex) => {
@@ -1106,23 +1522,38 @@ export class Plot {
             primitive.id.startsWith(`${expression.id}-`),
           ),
         );
+        const polarPanel = panelExpressions.some((expression) =>
+          expression.tableSeries?.some((series) => series.coordinateType === "POLAR")
+        );
         return {
           id: `panel-${panelIndex + 1}`,
+          ...(polarPanel ? { projection: "polar" as const } : {}),
           xAxis: {
-          min: this.viewport.xMin,
-          max: this.viewport.xMax,
-          scale: this.axisScales.x,
-          shareGroup: "shared-x",
-          label: this.settings.xAxisLabel,
+            min: this.viewport.xMin,
+            max: this.viewport.xMax,
+            scale: this.axisScales.x,
+            shareGroup: "shared-x",
+            label: polarPanel ? "Angle (degrees)" : this.settings.xAxisLabel,
+            tickPositions: this.xAxisOptions.tickPositions,
+            tickFormatter: this.xAxisOptions.tickFormatter,
+            tickPrecision: this.xAxisOptions.tickPrecision,
+            minorTicks: this.xAxisOptions.minorTicks,
+            minorTickCount: this.xAxisOptions.minorTickCount,
           },
           yAxis: {
-          min: this.viewport.yMin,
-          max: this.viewport.yMax,
-          scale: this.axisScales.y,
-          shareGroup: "shared-y",
-          label: this.settings.yAxisLabel,
+            min: this.viewport.yMin,
+            max: this.viewport.yMax,
+            scale: this.axisScales.y,
+            shareGroup: "shared-y",
+            label: polarPanel ? "Radius" : this.settings.yAxisLabel,
+            tickPositions: this.yAxisOptions.tickPositions,
+            tickFormatter: this.yAxisOptions.tickFormatter,
+            tickPrecision: this.yAxisOptions.tickPrecision,
+            minorTicks: this.yAxisOptions.minorTicks,
+            minorTickCount: this.yAxisOptions.minorTickCount,
           },
           primitives: panelPrimitives,
+          spines: this.spines.length > 0 ? this.spines : undefined,
         };
       }),
     };
@@ -1143,7 +1574,11 @@ export class Plot {
     this.destroyed = true;
     this.resizeObserver.disconnect();
     this.worker.terminate();
-    if (this.pendingTimer !== undefined) window.clearTimeout(this.pendingTimer);
+    for (const waiter of this.dslCompileWaiters.values()) {
+      waiter.reject(new Error("The graph renderer was closed."));
+    }
+    this.dslCompileWaiters.clear();
+    this.cancelPendingSampling();
     this.settleRenderWaiters(new Error("The graph renderer was closed."));
     this.canvas.removeEventListener("pointerdown", this.onPointerDown);
     this.canvas.removeEventListener("pointermove", this.onPointerMove);
@@ -1162,6 +1597,7 @@ export class Plot {
     const ratio = Math.min(window.devicePixelRatio || 1, 2.5);
     this.width = Math.max(1, rect.width);
     this.height = Math.max(1, rect.height);
+    if (this.polarMode && !this.is3dMode) this.fitPolarViewportToCanvas();
     if (!this.is3dMode) {
       this.canvas.width = Math.round(this.width * ratio);
       this.canvas.height = Math.round(this.height * ratio);
@@ -1173,6 +1609,10 @@ export class Plot {
   }
 
   private requestSamples(): void {
+    if (this.samplingRequestInFlight) {
+      this.samplingQueued = true;
+      return;
+    }
     if (this.dslMode) {
       if (this.width < 2) return;
       this.revision += 1;
@@ -1197,6 +1637,7 @@ export class Plot {
         zLogScale: this.is3dMode && this.axes.zLogScale,
         plane: this.plane,
       });
+      this.samplingRequestInFlight = true;
       return;
     }
     const expressions = this.expressions.filter(
@@ -1226,6 +1667,18 @@ export class Plot {
       zLogScale: this.is3dMode && this.axes.zLogScale,
       plane: this.plane,
     });
+    this.samplingRequestInFlight = true;
+  }
+
+  private cancelPendingSampling(): void {
+    if (this.pendingTimer !== undefined) {
+      window.clearTimeout(this.pendingTimer);
+      this.pendingTimer = undefined;
+    }
+    if (this.pendingSamplingFrame !== undefined) {
+      window.cancelAnimationFrame(this.pendingSamplingFrame);
+      this.pendingSamplingFrame = undefined;
+    }
   }
 
   private draw(): void {
@@ -1286,8 +1739,20 @@ export class Plot {
       if (expression.variableName) continue;
       if (expression.text !== undefined) continue;
       if (expression.tableSeries) {
-        for (const series of expression.tableSeries) {
-          this.drawTableSeries(expression, series);
+        const firstType = expression.tableSeries[0]?.statisticalType;
+        if (
+          firstType === "GROUPED_BAR" ||
+          firstType === "STACKED_BAR" ||
+          firstType === "FILL_BETWEEN"
+        ) {
+          this.drawStatisticalPrimitives(
+            expression,
+            combinedStatisticalPrimitives(expression.tableSeries),
+          );
+        } else {
+          for (const series of expression.tableSeries) {
+            this.drawTableSeries(expression, series);
+          }
         }
         continue;
       }
@@ -1368,7 +1833,7 @@ export class Plot {
 
     if (expression.fill !== false) {
       context.save();
-      context.fillStyle = expression.color;
+      context.fillStyle = this.graphColor(expression.color);
       context.globalAlpha = expression.fillOpacity ?? 0.22;
       let segmentStart = -1;
       const fillSegment = (segmentEnd: number) => {
@@ -1469,9 +1934,22 @@ export class Plot {
     const theme = getFigureThemeColors(this.getFigureTheme());
     context.fillStyle = theme.background;
     context.fillRect(0, 0, width, height);
+    if (this.polarMode) {
+      this.drawPolarGrid(theme);
+      return;
+    }
 
-    const xStep = tickStep((viewport.xMax - viewport.xMin) / Math.max(3, width / 86));
-    const yStep = tickStep((viewport.yMax - viewport.yMin) / Math.max(3, height / 62));
+    const targetXCount = Math.max(3, width / 86);
+    const targetYCount = Math.max(3, height / 62);
+    const xTicks = getTickPositions(viewport.xMin, viewport.xMax, this.xAxisOptions, targetXCount);
+    const yTicks = getTickPositions(viewport.yMin, viewport.yMax, this.yAxisOptions, targetYCount);
+    const xMinorTicks = this.xAxisOptions.minorTicks
+      ? getMinorTickPositions(xTicks, viewport.xMin, viewport.xMax, this.xAxisOptions.minorTickCount ?? 4)
+      : [];
+    const yMinorTicks = this.yAxisOptions.minorTicks
+      ? getMinorTickPositions(yTicks, viewport.yMin, viewport.yMax, this.yAxisOptions.minorTickCount ?? 4)
+      : [];
+
     context.lineWidth = 1;
     context.strokeStyle = theme.grid;
     context.fillStyle = theme.text;
@@ -1479,12 +1957,12 @@ export class Plot {
 
     if (this.showGrid) {
       context.beginPath();
-      for (let x = Math.ceil(viewport.xMin / xStep) * xStep; x <= viewport.xMax; x += xStep) {
+      for (const x of xTicks) {
         const point = worldToScreen(x, 0, viewport, width, height);
         context.moveTo(point.x, 0);
         context.lineTo(point.x, height);
       }
-      for (let y = Math.ceil(viewport.yMin / yStep) * yStep; y <= viewport.yMax; y += yStep) {
+      for (const y of yTicks) {
         const point = worldToScreen(0, y, viewport, width, height);
         context.moveTo(0, point.y);
         context.lineTo(width, point.y);
@@ -1515,6 +1993,8 @@ export class Plot {
       context.lineWidth = 1;
       context.strokeRect(0.5, 0.5, width - 1, height - 1);
     }
+
+    // Draw major ticks
     if (this.tickDirection !== "none") {
       const tickSize = 4;
       const horizontalAxisY = axisY ?? height;
@@ -1522,7 +2002,7 @@ export class Plot {
       context.strokeStyle = theme.axis;
       context.lineWidth = 1;
       context.beginPath();
-      for (let x = Math.ceil(viewport.xMin / xStep) * xStep; x <= viewport.xMax; x += xStep) {
+      for (const x of xTicks) {
         if (x === 0) continue;
         const px = worldToScreen(x, 0, viewport, width, height).x;
         const edgeY = this.tickDirection === "inside"
@@ -1531,7 +2011,7 @@ export class Plot {
         context.moveTo(px, horizontalAxisY);
         context.lineTo(px, edgeY);
       }
-      for (let y = Math.ceil(viewport.yMin / yStep) * yStep; y <= viewport.yMax; y += yStep) {
+      for (const y of yTicks) {
         if (y === 0) continue;
         const py = worldToScreen(0, y, viewport, width, height).y;
         const edgeX = this.tickDirection === "inside"
@@ -1543,24 +2023,171 @@ export class Plot {
       context.stroke();
     }
 
+    // Draw minor ticks
+    if (this.tickDirection !== "none" && (xMinorTicks.length > 0 || yMinorTicks.length > 0)) {
+      const minorTickSize = 2;
+      const horizontalAxisY = axisY ?? height;
+      const verticalAxisX = axisX ?? 0;
+      context.strokeStyle = theme.axis;
+      context.lineWidth = 0.5;
+      context.beginPath();
+      for (const x of xMinorTicks) {
+        if (x === 0) continue;
+        const px = worldToScreen(x, 0, viewport, width, height).x;
+        const edgeY = this.tickDirection === "inside"
+          ? horizontalAxisY - minorTickSize
+          : horizontalAxisY + minorTickSize;
+        context.moveTo(px, horizontalAxisY);
+        context.lineTo(px, edgeY);
+      }
+      for (const y of yMinorTicks) {
+        if (y === 0) continue;
+        const py = worldToScreen(0, y, viewport, width, height).y;
+        const edgeX = this.tickDirection === "inside"
+          ? verticalAxisX + minorTickSize
+          : verticalAxisX - minorTickSize;
+        context.moveTo(verticalAxisX, py);
+        context.lineTo(edgeX, py);
+      }
+      context.stroke();
+    }
+
+    // Draw spines
+    if (this.spines.length > 0) {
+      for (const spine of this.spines) {
+        if (!spine.visible) continue;
+        const style = spine.style ?? { color: theme.axis, width: 1, dash: "SOLID" };
+        context.strokeStyle = style.color;
+        context.lineWidth = style.width;
+        if (style.dash === "DASHED") {
+          context.setLineDash([style.width * 6, style.width * 4]);
+        } else if (style.dash === "DOTTED") {
+          context.setLineDash([style.width, style.width * 2]);
+        } else {
+          context.setLineDash([]);
+        }
+        context.beginPath();
+        let x1: number, y1: number, x2: number, y2: number;
+        switch (spine.side) {
+          case "bottom":
+            y1 = y2 = worldToScreen(0, viewport.yMin, viewport, width, height).y;
+            x1 = worldToScreen(viewport.xMin, 0, viewport, width, height).x;
+            x2 = worldToScreen(viewport.xMax, 0, viewport, width, height).x;
+            break;
+          case "top":
+            y1 = y2 = worldToScreen(0, viewport.yMax, viewport, width, height).y;
+            x1 = worldToScreen(viewport.xMin, 0, viewport, width, height).x;
+            x2 = worldToScreen(viewport.xMax, 0, viewport, width, height).x;
+            break;
+          case "left":
+            x1 = x2 = worldToScreen(viewport.xMin, 0, viewport, width, height).x;
+            y1 = worldToScreen(0, viewport.yMin, viewport, width, height).y;
+            y2 = worldToScreen(0, viewport.yMax, viewport, width, height).y;
+            break;
+          case "right":
+            x1 = x2 = worldToScreen(viewport.xMax, 0, viewport, width, height).x;
+            y1 = worldToScreen(0, viewport.yMin, viewport, width, height).y;
+            y2 = worldToScreen(0, viewport.yMax, viewport, width, height).y;
+            break;
+        }
+        context.moveTo(x1, y1);
+        context.lineTo(x2, y2);
+        context.stroke();
+      }
+      context.setLineDash([]);
+    }
+
     context.textAlign = "left";
     context.textBaseline = "top";
     const xLabelY = axisY === undefined
       ? height - 16
-      : Math.min(height - 16, Math.max(4, axisY + 5));
-    for (let x = Math.ceil(viewport.xMin / xStep) * xStep; x <= viewport.xMax; x += xStep) {
-      if (Math.abs(x) < xStep / 2) continue;
+      : Math.min(height - 16, Math.max(4, (axisY ?? height) + 5));
+    for (const x of xTicks) {
+      if (xTicks.length > 1 && Math.abs(x - xTicks[0]) < (xTicks[1] - xTicks[0]) / 2) continue;
       const px = worldToScreen(x, 0, viewport, width, height).x;
-      context.fillText(formatTick(x), px + 4, xLabelY);
+      context.fillText(formatTick(x, this.xAxisOptions), px + 4, xLabelY);
     }
     context.textAlign = "right";
-    const yLabelX = axisX === undefined ? 24 : Math.max(24, axisX - 6);
-    for (let y = Math.ceil(viewport.yMin / yStep) * yStep; y <= viewport.yMax; y += yStep) {
-      if (Math.abs(y) < yStep / 2) continue;
+    const yLabelX = axisX === undefined ? 24 : Math.max(24, (axisX ?? 0) - 6);
+    for (const y of yTicks) {
+      if (yTicks.length > 1 && Math.abs(y - yTicks[0]) < (yTicks[1] - yTicks[0]) / 2) continue;
       const py = worldToScreen(0, y, viewport, width, height).y;
-      context.fillText(formatTick(y), yLabelX, Math.min(height - 16, Math.max(4, py - 7)));
+      context.fillText(formatTick(y, this.yAxisOptions), yLabelX, Math.min(height - 16, Math.max(4, py - 7)));
     }
     this.drawAxisLabels(axisX, axisY);
+  }
+
+  private drawPolarGrid(theme: ReturnType<typeof getFigureThemeColors>): void {
+    const { context, width, height, viewport } = this;
+    const radius = Math.max(
+      0,
+      Math.min(-viewport.xMin, viewport.xMax, -viewport.yMin, viewport.yMax),
+    );
+    if (radius <= 0) return;
+    const center = worldToScreen(0, 0, viewport, width, height);
+    const pixelsPerUnit = width / (viewport.xMax - viewport.xMin);
+    const radiusPixels = radius * pixelsPerUnit;
+    const step = tickStep(radius / 5);
+    context.lineWidth = 1;
+    context.font = "11px ui-sans-serif, system-ui, sans-serif";
+    if (this.showGrid) {
+      context.strokeStyle = theme.grid;
+      context.fillStyle = theme.text;
+      context.beginPath();
+      for (let value = step; value <= radius + step * 1e-8; value += step) {
+        context.moveTo(center.x + value * pixelsPerUnit, center.y);
+        context.arc(center.x, center.y, value * pixelsPerUnit, 0, 2 * Math.PI);
+      }
+      for (let angle = 0; angle < 360; angle += 30) {
+        const radians = angle * Math.PI / 180;
+        context.moveTo(center.x, center.y);
+        context.lineTo(
+          center.x + Math.cos(radians) * radiusPixels,
+          center.y - Math.sin(radians) * radiusPixels,
+        );
+      }
+      context.stroke();
+      context.textAlign = "left";
+      context.textBaseline = "top";
+      for (let value = step; value <= radius + step * 1e-8; value += step) {
+        const y = center.y - value * pixelsPerUnit;
+        context.fillText(formatTick(value), center.x + 4, Math.max(2, y + 2));
+      }
+      context.textAlign = "center";
+      context.textBaseline = "middle";
+      for (let angle = 0; angle < 360; angle += 30) {
+        const radians = angle * Math.PI / 180;
+        const labelRadius = Math.max(0, radiusPixels - 14);
+        context.fillText(
+          `${angle}°`,
+          center.x + Math.cos(radians) * labelRadius,
+          center.y - Math.sin(radians) * labelRadius,
+        );
+      }
+    }
+    if (this.showAxes) {
+      context.strokeStyle = theme.axis;
+      context.lineWidth = 1.3;
+      context.beginPath();
+      context.moveTo(center.x, center.y);
+      context.lineTo(center.x + radiusPixels, center.y);
+      context.moveTo(center.x, center.y);
+      context.lineTo(center.x, center.y - radiusPixels);
+      context.stroke();
+    }
+    if (this.showFrame) {
+      context.strokeStyle = theme.axis;
+      context.lineWidth = 1;
+      context.strokeRect(0.5, 0.5, width - 1, height - 1);
+    }
+    context.fillStyle = theme.text;
+    context.font = "12px ui-sans-serif, system-ui, sans-serif";
+    context.textAlign = "right";
+    context.textBaseline = "bottom";
+    context.fillText("θ (degrees)", width - 8, height - 8);
+    context.textAlign = "left";
+    context.textBaseline = "top";
+    context.fillText("r", center.x + 7, Math.max(4, center.y - radiusPixels + 6));
   }
 
   private drawLegend(): void {
@@ -1588,7 +2215,7 @@ export class Plot {
     context.textAlign = "left";
     items.forEach((item, index) => {
       const centerY = y + 15 + index * 19;
-      context.strokeStyle = item.color;
+      context.strokeStyle = this.graphColor(item.color);
       context.lineWidth = item.width;
       context.setLineDash(
         item.dash === "DASHED"
@@ -1603,7 +2230,7 @@ export class Plot {
       context.stroke();
       context.setLineDash([]);
       if (item.marker) {
-        context.fillStyle = item.color;
+        context.fillStyle = this.graphColor(item.color);
         context.beginPath();
         context.arc(x + 19, centerY, 3, 0, Math.PI * 2);
         context.fill();
@@ -1624,7 +2251,7 @@ export class Plot {
     const theme = getFigureThemeColors(this.getFigureTheme());
     const gradient = context.createLinearGradient(0, y + barHeight, 0, y);
     colorMapGradient(colorbar.colorMap).forEach((color, index, colors) => {
-      gradient.addColorStop(index / (colors.length - 1), color);
+      gradient.addColorStop(index / (colors.length - 1), this.graphColor(color));
     });
     context.save();
     context.font = "10px ui-sans-serif, system-ui, sans-serif";
@@ -1711,8 +2338,8 @@ export class Plot {
     const length = Math.hypot(dx, dy);
 
     context.save();
-    context.strokeStyle = expression.color;
-    context.fillStyle = expression.color;
+    context.strokeStyle = this.graphColor(expression.color);
+    context.fillStyle = this.graphColor(expression.color);
     context.lineWidth = expression.lineWidth ?? 2;
     context.globalAlpha = (expression.lineOpacity ?? 1) * (subdued ? 0.4 : 1);
     context.setLineDash(
@@ -1796,12 +2423,17 @@ export class Plot {
   }
 
   private getFigureTheme(): FigureTheme {
+    if (this.darkInterface) return "night";
     switch (this.settings.theme) {
       case "NIGHT": return "night";
       case "MONOCHROME": return "monochrome";
       case "PAPER": return "paper";
       default: return this.figureTheme;
     }
+  }
+
+  private graphColor(color: string): string {
+    return this.getFigureTheme() === "night" ? lightenGraphColor(color) : color;
   }
 
   private drawTableSeries(expression: Expression, series: NativeTableSeries): void {
@@ -1814,6 +2446,8 @@ export class Plot {
           { ...series, color },
           this.viewport.xMax - this.viewport.xMin,
           this.axisScales.y === "log" ? this.viewport.yMin : 0,
+          this.viewport.yMax - this.viewport.yMin,
+          this.width / this.height,
         ),
       );
       return;
@@ -1822,7 +2456,7 @@ export class Plot {
       const { context, width, height, viewport } = this;
       context.save();
       context.beginPath();
-      context.strokeStyle = color;
+      context.strokeStyle = this.graphColor(color);
       context.lineWidth = series.lineWidth ?? 1.5;
       context.globalAlpha = series.lineOpacity ?? 1;
       context.lineCap = "butt";
@@ -1901,7 +2535,7 @@ export class Plot {
       const baseline = this.axisScales.y === "log" ? viewport.yMin : 0;
       context.save();
       context.beginPath();
-      context.strokeStyle = color;
+      context.strokeStyle = this.graphColor(color);
       context.lineWidth = series.lineWidth ?? 2.5;
       context.globalAlpha = series.lineOpacity ?? 1;
       for (const point of series.points) {
@@ -1932,7 +2566,7 @@ export class Plot {
       const lineWidth = series.lineWidth ?? 2.5;
       context.save();
       context.beginPath();
-      context.strokeStyle = color;
+      context.strokeStyle = this.graphColor(color);
       context.lineWidth = lineWidth;
       context.globalAlpha = series.lineOpacity ?? 1;
       context.lineJoin = "round";
@@ -1990,7 +2624,7 @@ export class Plot {
     const step = (rangeMax - rangeMin) / (values.length - 1);
     context.save();
     context.beginPath();
-    context.strokeStyle = color;
+    context.strokeStyle = this.graphColor(color);
     context.lineWidth = lineWidth;
     context.globalAlpha = lineOpacity;
     context.lineJoin = "round";
@@ -2050,7 +2684,7 @@ export class Plot {
     const { context, width, height, viewport } = this;
     context.save();
     context.beginPath();
-    context.strokeStyle = color;
+    context.strokeStyle = this.graphColor(color);
     context.lineWidth = lineWidth;
     context.globalAlpha = lineOpacity;
     context.lineJoin = "round";
@@ -2153,18 +2787,41 @@ export class Plot {
         context.moveTo(points[0].x, points[0].y);
         for (const point of points.slice(1)) context.lineTo(point.x, point.y);
         context.closePath();
-        context.fillStyle = primitive.style.color;
+        context.fillStyle = this.graphColor(primitive.style.color);
         context.globalAlpha = primitive.fillOpacity * (primitive.style.opacity ?? 1);
         context.fill();
         context.globalAlpha = primitive.style.opacity ?? 1;
-        context.strokeStyle = primitive.style.color;
+        context.strokeStyle = this.graphColor(primitive.style.color);
         context.lineWidth = primitive.style.width;
         context.stroke();
+        context.restore();
+      } else if (primitive.kind === "text") {
+        const position = worldToScreen(
+          primitive.point.x,
+          primitive.point.y,
+          viewport,
+          width,
+          height,
+          this.axisScales,
+        );
+        if (!Number.isFinite(position.x) || !Number.isFinite(position.y)) continue;
+        context.save();
+        context.fillStyle = this.graphColor(primitive.color);
+        context.font = "12px system-ui, sans-serif";
+        context.textAlign = primitive.orientation === "LEFT"
+          ? "right"
+          : primitive.orientation === "RIGHT" ? "left" : "center";
+        context.textBaseline = primitive.orientation === "BELOW" ? "top" : "middle";
+        context.fillText(
+          primitive.text,
+          position.x + (primitive.offset?.x ?? 0),
+          position.y + (primitive.offset?.y ?? 0),
+        );
         context.restore();
       } else if (primitive.kind === "line") {
         context.save();
         context.beginPath();
-        context.strokeStyle = primitive.style.color;
+        context.strokeStyle = this.graphColor(primitive.style.color);
         context.lineWidth = primitive.style.width;
         context.globalAlpha = primitive.style.opacity ?? 1;
         context.setLineDash(
@@ -2213,7 +2870,7 @@ export class Plot {
         context.save();
         context.beginPath();
         context.arc(position.x, position.y, primitive.size / 2, 0, Math.PI * 2);
-        context.strokeStyle = primitive.style.color;
+        context.strokeStyle = this.graphColor(primitive.style.color);
         context.lineWidth = primitive.style.width;
         context.globalAlpha = primitive.style.opacity ?? 1;
         context.stroke();
@@ -2241,8 +2898,8 @@ export class Plot {
     const style = expression.pointStyle ?? "POINT";
 
     context.save();
-    context.strokeStyle = expression.color;
-    context.fillStyle = expression.color;
+    context.strokeStyle = this.graphColor(expression.color);
+    context.fillStyle = this.graphColor(expression.color);
     context.lineWidth = Math.max(1, diameter / 7);
     context.globalAlpha = expression.pointOpacity ?? 1;
     context.beginPath();
@@ -2355,7 +3012,7 @@ export class Plot {
     const { context } = this;
     const gap = offset + 5;
     context.save();
-    context.fillStyle = color;
+    context.fillStyle = this.graphColor(color);
     context.font = `${12 * scale}px ui-sans-serif, system-ui, sans-serif`;
     let textX = x;
     let textY = y;
@@ -2390,7 +3047,12 @@ export class Plot {
     textX += annotation.offset?.x ?? 0;
     textY += annotation.offset?.y ?? 0;
     if (annotation.arrow) {
-      drawAnnotationArrow(context, { x, y }, { x: textX, y: textY }, color);
+      drawAnnotationArrow(
+        context,
+        { x, y },
+        { x: textX, y: textY },
+        this.graphColor(color),
+      );
     }
     context.fillText(label, textX, textY);
     context.restore();
@@ -2597,8 +3259,15 @@ export class Plot {
   }
 
   private queueSampling(): void {
-    if (this.pendingTimer !== undefined) window.clearTimeout(this.pendingTimer);
-    this.pendingTimer = window.setTimeout(() => this.requestSamples(), 55);
+    if (this.pendingTimer !== undefined) {
+      window.clearTimeout(this.pendingTimer);
+      this.pendingTimer = undefined;
+    }
+    if (this.pendingSamplingFrame !== undefined) return;
+    this.pendingSamplingFrame = window.requestAnimationFrame(() => {
+      this.pendingSamplingFrame = undefined;
+      this.requestSamples();
+    });
   }
 
   private waitForNextRender(): Promise<void> {
@@ -2640,10 +3309,6 @@ function tickStep(rawStep: number): number {
   const scaled = rawStep / power;
   const factor = scaled < 1.5 ? 1 : scaled < 3.5 ? 2 : scaled < 7.5 ? 5 : 10;
   return factor * power;
-}
-
-function formatTick(value: number): string {
-  return Number.isInteger(value) ? String(value) : Number(value.toPrecision(3)).toString();
 }
 
 function zoomBound(

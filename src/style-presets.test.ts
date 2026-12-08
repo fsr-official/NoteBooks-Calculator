@@ -48,10 +48,10 @@ describe("saved figure style presets", () => {
     expect(() => saveFigureStylePreset("   ", style(""), storage)).toThrow(/Style names/);
 
     const invalidStorage = makeStorage();
-    invalidStorage.setItem("graphing-calculator.figure-styles.v1", "{");
+    invalidStorage.setItem("graphing-calculator.figure-styles.v2", "{");
     expect(() => readFigureStylePresets(invalidStorage)).toThrow(/corrupted/);
     invalidStorage.setItem(
-      "graphing-calculator.figure-styles.v1",
+      "graphing-calculator.figure-styles.v2",
       JSON.stringify([saved[0], saved[0]]),
     );
     expect(() => readFigureStylePresets(invalidStorage)).toThrow(/duplicate names/);

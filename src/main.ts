@@ -1,8 +1,14 @@
 import "mathlive/fonts.css";
 import "./style.css";
 import { Plot, type PlotExpression } from "./plot";
-import type { NativeGraphDocument, NativeTableColumn } from "./engine";
+import type {
+  DslDiagnostic,
+  NativeGraphDocument,
+  NativeTableColumn,
+} from "./engine";
 import type { AxisScale } from "./viewport";
+import type { SeriesPoint } from "./series";
+import type { FigureStyle } from "./figure";
 import {
   IMPORT_LIMITS,
   parseCsv,
@@ -10,12 +16,27 @@ import {
   type ImportedTable,
 } from "./data-import";
 import {
+  buildConfidenceEllipse,
+  buildErrorBandPlot,
+  buildFillBetweenPlot,
+  buildHeatmapPlot,
+  buildHistogramPlot,
+  buildGroupedBarPlot,
+  buildPiePlot,
+  buildPcolormeshPlot,
+  buildSpectrogramPlot,
   buildContourfPlot,
+  buildContourPlot,
+  buildTriContourfPlot,
   buildQuiverPlot,
   buildStatisticalPlot,
   buildStreamPlot,
+  buildStackPlot,
+  buildEventPlot,
   MAX_STATISTICAL_SAMPLES,
   polarToCartesian,
+  buildSpectrogramField,
+  summarizeSeries,
   ternaryToCartesian,
 } from "./series";
 import {
@@ -31,6 +52,27 @@ import {
   type ImportedPlotType,
   type GraphSpec,
 } from "./graph-spec";
+import {
+  nextSliderValue,
+  validateSliderBounds,
+  type SliderBounds,
+} from "./slider-playback";
+import {
+  parseInterfaceThemePreference,
+  resolveInterfaceTheme,
+  type InterfaceTheme,
+  type InterfaceThemePreference,
+} from "./interface-theme";
+import {
+  explainDslDiagnostic,
+  formatDslDiagnostic,
+} from "./dsl-diagnostics";
+import type { DslEditorController } from "./dsl-editor";
+import {
+  appendPreservedDslDraft,
+  convertDslDocumentToExpressions,
+  convertExpressionsToDsl,
+} from "./mode-conversion";
 
 type MathField = HTMLElement & {
   value: string;
@@ -52,6 +94,7 @@ type ExpressionRow = {
   sliderControls: Map<string, SliderControl>;
   error: HTMLElement;
   errorMark: HTMLElement;
+  orderHandle: HTMLButtonElement;
   colorTrigger: HTMLButtonElement;
   colorMenu: HTMLElement;
   colorPicker: HTMLInputElement;
@@ -64,8 +107,16 @@ type SliderExpression = NativeGraphDocument["expressions"][number] & {
 };
 type SliderItem = { name: string; value: number; min: number; max: number; step?: number };
 type SliderControl = {
+  name: string;
+  mode: "dsl" | "expression";
   input: HTMLInputElement;
   output: HTMLOutputElement;
+  playButton: HTMLButtonElement;
+  speedInput: HTMLSelectElement;
+  editableBounds: boolean;
+  minInput?: HTMLInputElement;
+  maxInput?: HTMLInputElement;
+  stepInput?: HTMLInputElement;
   min: number;
   max: number;
   step: string;
@@ -82,6 +133,7 @@ const MAX_DATA_MARKERS = 10_000;
 let importedTable: ImportedTable | undefined;
 let importedPlot: PlotExpression | undefined;
 let ternaryPreviousScales: { x: string; y: string } | undefined;
+let polarPreviousScales: { x: string; y: string } | undefined;
 const app = document.querySelector<HTMLDivElement>("#app");
 if (!app) throw new Error("Calculator root element is missing.");
 
@@ -98,18 +150,34 @@ app.innerHTML = `
         <span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>
         <span>Graphing Calculator</span>
       </a>
-      <button
-        class="dsl-toggle"
-        type="button"
-        role="switch"
-        aria-label="DSL mode"
-        aria-checked="false"
-        aria-controls="dsl-editor"
-      >
-        <span>DSL</span>
-        <span class="dsl-switch-track" aria-hidden="true"><span></span></span>
-        <span class="dsl-toggle-state">Off</span>
-      </button>
+      <div class="topbar-actions">
+        <button
+          class="appearance-toggle"
+          type="button"
+          aria-label="Dark mode"
+          aria-pressed="false"
+          title="Switch to dark mode"
+        >
+          <svg class="appearance-icon" viewBox="0 0 20 20" aria-hidden="true">
+            <path class="moon-icon" d="M16.8 12.9A7.3 7.3 0 0 1 7.1 3.2a7.3 7.3 0 1 0 9.7 9.7Z" />
+            <circle class="sun-icon" cx="10" cy="10" r="3" />
+            <path class="sun-icon" d="M10 1.5v2M10 16.5v2M1.5 10h2M16.5 10h2M4 4l1.4 1.4m9.2 9.2L16 16m0-12-1.4 1.4m-9.2 9.2L4 16" />
+          </svg>
+          <span class="appearance-toggle-label">Dark</span>
+        </button>
+        <button
+          class="dsl-toggle"
+          type="button"
+          role="switch"
+          aria-label="DSL mode"
+          aria-checked="false"
+          aria-controls="dsl-editor"
+        >
+          <span>DSL</span>
+          <span class="dsl-switch-track" aria-hidden="true"><span></span></span>
+          <span class="dsl-toggle-state">Off</span>
+        </button>
+      </div>
     </header>
     <nav class="mobile-view-tabs" aria-label="Calculator view">
       <button type="button" data-mobile-view="graph" aria-pressed="true">Graph</button>
@@ -140,7 +208,7 @@ app.innerHTML = `
           <table class="expression-table">
             <thead>
               <tr>
-                <th scope="col" class="expression-number-heading">Sl No</th>
+                <th scope="col" class="expression-number-heading">Order</th>
                 <th scope="col">Color</th>
                 <th scope="col">Expression</th>
               </tr>
@@ -163,19 +231,27 @@ app.innerHTML = `
               Y
               <select aria-label="Y data column"></select>
             </label>
+            <label class="imported-second-y-column" hidden>
+              Y2
+              <select aria-label="Second Y data column"></select>
+            </label>
+            <label class="imported-category-column" hidden>
+              Category labels
+              <select aria-label="Category label column"></select>
+            </label>
             <label class="imported-third-column" hidden>
               C
               <select aria-label="Third data column"></select>
             </label>
-            <label class="imported-field-column" hidden>
+            <label class="imported-field-column imported-z-column" hidden>
               Z
               <select aria-label="Z data column"></select>
             </label>
-            <label class="imported-field-column" hidden>
+            <label class="imported-field-column imported-u-column" hidden>
               U
               <select aria-label="U data column"></select>
             </label>
-            <label class="imported-field-column" hidden>
+            <label class="imported-field-column imported-v-column" hidden>
               V
               <select aria-label="V data column"></select>
             </label>
@@ -185,15 +261,50 @@ app.innerHTML = `
                 <option value="LINE">Line</option>
                 <option value="STEP">Step</option>
                 <option value="STEM">Stem</option>
+                <option value="BAR">Bar chart (X/Y)</option>
+                <option value="GROUPED_BAR">Grouped bars (Y/Y2)</option>
+                <option value="STACKED_BAR">Stacked bars (Y/Y2)</option>
+                <option value="PIE">Pie chart</option>
+                <option value="DONUT">Donut chart</option>
+                <option value="FILL_BETWEEN">Fill between (Y/Y2)</option>
                 <option value="HISTOGRAM">Histogram (Y values)</option>
                 <option value="BOX">Box plot (Y values)</option>
                 <option value="VIOLIN">Violin plot (Y values)</option>
                 <option value="HEXBIN">Hexbin density (X/Y)</option>
                 <option value="CONTOURF">Filled contours (X/Y/Z)</option>
+                <option value="CONTOUR">Line contours (X/Y/Z)</option>
+                <option value="HEATMAP">Heatmap (X/Y/Z centers)</option>
+                <option value="PCOLORMESH">Pcolormesh (X/Y/Z vertices)</option>
+                <option value="TRICONTOURF">Triangulated contours (scattered X/Y/Z)</option>
+                <option value="SPECTROGRAM">Spectrogram (time/signal)</option>
                 <option value="QUIVER">Vector arrows (X/Y/U/V)</option>
                 <option value="STREAM">Streamlines (X/Y/U/V)</option>
                 <option value="POLAR">Polar (angle/radius)</option>
                 <option value="TERNARY">Ternary (A/B/C)</option>
+                <option value="ERROR_BAND">Error band (X/Y/size)</option>
+                <option value="CONFIDENCE_ELLIPSE">Confidence ellipse (X/Y)</option>
+                <option value="STACKPLOT">Stacked area (Y1/Y2/...)</option>
+                <option value="EVENTPLOT">Event/raster plot (positions)</option>
+              </select>
+            </label>
+            <label class="imported-histogram-weight" hidden>
+              Weights
+              <select aria-label="Histogram weight column"></select>
+            </label>
+            <label class="imported-histogram-option" hidden>
+              <input type="checkbox" class="imported-histogram-cumulative" aria-label="Cumulative histogram">
+              Cumulative
+            </label>
+            <label class="imported-histogram-option" hidden>
+              <input type="checkbox" class="imported-histogram-density" aria-label="Normalize histogram density">
+              Density
+            </label>
+            <label class="imported-confidence-control" hidden>
+              Coverage
+              <select aria-label="Confidence ellipse coverage">
+                <option value="0.9">90%</option>
+                <option value="0.95" selected>95%</option>
+                <option value="0.99">99%</option>
               </select>
             </label>
             <label class="imported-marker-toggle">
@@ -250,18 +361,31 @@ app.innerHTML = `
             </label>
           </div>
           <button type="button" class="plot-imported-data">Plot selected columns</button>
+          <p class="imported-data-summary" aria-live="polite"></p>
           <div class="imported-data-preview"></div>
         </section>
         <section id="dsl-editor" class="dsl-editor" aria-label="Desmos DSL input" hidden>
-          <label for="dsl-source">Desmos DSL</label>
-          <textarea id="dsl-source" spellcheck="false">@curve [color=#14748a]: y=sin(x)
-@parabola [color=#c45a3d]: y=x^2
-@circle [parametricDomain=(0,2\\pi), color=#4d7f58]: \\left(3+\\cos(t),3+\\sin(t)\\right)
-@rose [polarDomain=(0,2\\pi), color=#8a63aa]: r=2\\cos(3\\theta)
-%note hint: Hex colors use the #rrggbb format.
-%table samples
-  col latex=x_1 values=(-2,-1,0,1,2) points lines
-  col latex=y_1 values=(4,1,0,1,4) color=#8a63aa</textarea>
+          <label for="dsl-code-editor">Desmos DSL</label>
+          <div id="dsl-code-editor" class="dsl-code-editor"></div>
+          <textarea id="dsl-source" aria-hidden="true" hidden></textarea>
+          <details class="dsl-syntax-helper">
+            <summary>Syntax help and examples</summary>
+            <p>Choose an example to insert it at the editor cursor.</p>
+            <div class="dsl-example-list">
+              <button type="button" data-dsl-example="curve">Curve</button>
+              <button type="button" data-dsl-example="slider">Slider</button>
+              <button type="button" data-dsl-example="parametric">Parametric</button>
+              <button type="button" data-dsl-example="polar">Polar</button>
+              <button type="button" data-dsl-example="table">Table</button>
+              <button type="button" data-dsl-example="view">View bounds</button>
+            </div>
+            <p>
+              Expressions use <code>@id: math</code>. Use
+              <code>%view</code> for bounds and <code>%settings</code> for graph
+              options. Completion is available while typing and with
+              <kbd>Ctrl</kbd>+<kbd>Space</kbd>.
+            </p>
+          </details>
           <div class="dsl-actions">
             <button class="dsl-compile" type="button">Graph DSL</button>
           </div>
@@ -300,89 +424,262 @@ app.innerHTML = `
             <button type="button" data-export="svg">Export SVG</button>
             <button type="button" data-export="pdf">Export PDF</button>
           </div>
-          <div class="figure-controls">
-            <label>
-              Size
-              <span class="figure-size-inputs">
-                <input aria-label="Figure width in millimeters" data-figure-size="width" type="number" min="40" max="1000" step="1" value="180" required>
-                <span aria-hidden="true">×</span>
-                <input aria-label="Figure height in millimeters" data-figure-size="height" type="number" min="40" max="1000" step="1" value="110" required>
-                <span aria-hidden="true">mm</span>
-              </span>
-            </label>
-            <label>
-              Theme
-              <select aria-label="Figure theme" data-figure-theme>
-                <option value="paper">Paper</option>
-                <option value="night">Night</option>
-                <option value="monochrome">Monochrome</option>
-              </select>
-            </label>
-            <details class="figure-style-presets">
-              <summary>Styles</summary>
-              <div class="figure-style-menu">
-                <label>
-                  Saved
-                  <select aria-label="Saved figure style" data-style-preset>
-                    <option value="">Choose style…</option>
-                  </select>
-                </label>
-                <label>
-                  Name
-                  <input aria-label="Figure style name" data-style-name type="text" maxlength="48">
-                </label>
-                <button type="button" data-save-style>Save style</button>
-                <button type="button" data-clear-styles>Clear saved styles</button>
-              </div>
-            </details>
-            <label>
-              <input aria-label="Show graph grid" data-figure-grid type="checkbox" checked>
-              Grid
-            </label>
-            <label>
-              <input aria-label="Show origin axes" data-figure-axes type="checkbox" checked>
-              Axes
-            </label>
-            <label>
-              <input aria-label="Show plot frame" data-figure-frame type="checkbox">
-              Frame
-            </label>
-            <label>
-              Ticks
-              <select aria-label="Axis tick direction" data-figure-ticks>
-                <option value="none">None</option>
-                <option value="outside">Outside</option>
-                <option value="inside">Inside</option>
-              </select>
-            </label>
-            <label>
-              <input aria-label="Show graph legend" data-figure-legend type="checkbox">
-              Legend
-            </label>
-            <label>
-              Layout
-              <select aria-label="Figure layout" data-figure-layout>
-                <option value="1x1">1 panel</option>
-                <option value="1x2">2 panels</option>
-                <option value="2x2">4 panels</option>
-              </select>
-            </label>
-            <label>
-              X axis
-              <select aria-label="X axis scale" data-figure-scale="x">
-                <option value="linear">Linear</option>
-                <option value="log">Log</option>
-                <option value="symlog">Symlog</option>
-              </select>
-            </label>
-            <label>
-              Y axis
-              <select aria-label="Y axis scale" data-figure-scale="y">
-                <option value="linear">Linear</option>
-                <option value="log">Log</option>
-                <option value="symlog">Symlog</option>
-              </select>
-            </label>
+          <div class="figure-panel" role="region" aria-label="Figure settings">
+            <div class="figure-panel-tabs" role="tablist" aria-label="Figure settings categories">
+              <button role="tab" data-figure-tab="general" aria-selected="true" aria-controls="figure-tab-general" type="button">General</button>
+              <button role="tab" data-figure-tab="axes" aria-selected="false" aria-controls="figure-tab-axes" type="button">Axes</button>
+              <button role="tab" data-figure-tab="spines" aria-selected="false" aria-controls="figure-tab-spines" type="button">Spines</button>
+              <button role="tab" data-figure-tab="colorbar" aria-selected="false" aria-controls="figure-tab-colorbar" type="button">Colorbar</button>
+              <button role="tab" data-figure-tab="styles" aria-selected="false" aria-controls="figure-tab-styles" type="button">Styles</button>
+            </div>
+            <div class="figure-panel-content">
+              <section id="figure-tab-general" role="tabpanel" aria-labelledby="figure-tab-general" hidden>
+                <div class="figure-panel-section">
+                  <h3>Size & Layout</h3>
+                  <div class="figure-control-row">
+                    <label>
+                      Width
+                      <input aria-label="Figure width in millimeters" data-figure-size="width" type="number" min="40" max="1000" step="1" value="180" required>
+                      <span aria-hidden="true">mm</span>
+                    </label>
+                    <label>
+                      Height
+                      <input aria-label="Figure height in millimeters" data-figure-size="height" type="number" min="40" max="1000" step="1" value="110" required>
+                      <span aria-hidden="true">mm</span>
+                    </label>
+                  </div>
+                  <div class="figure-control-row">
+                    <label>
+                      Layout
+                      <select aria-label="Figure layout" data-figure-layout>
+                        <option value="1x1">1 panel</option>
+                        <option value="1x2">2 panels</option>
+                        <option value="2x2">4 panels</option>
+                      </select>
+                    </label>
+                  </div>
+                </div>
+                <div class="figure-panel-section">
+                  <h3>Theme & Visibility</h3>
+                  <div class="figure-control-row">
+                    <label>
+                      Theme
+                      <select aria-label="Figure theme" data-figure-theme>
+                        <option value="paper">Paper</option>
+                        <option value="night">Night</option>
+                        <option value="monochrome">Monochrome</option>
+                      </select>
+                    </label>
+                  </div>
+                  <div class="figure-control-row">
+                    <label class="figure-toggle">
+                      <input aria-label="Show graph grid" data-figure-grid type="checkbox" checked>
+                      <span class="toggle-track"><span class="toggle-thumb"></span></span>
+                      Grid
+                    </label>
+                    <label class="figure-toggle">
+                      <input aria-label="Show origin axes" data-figure-axes type="checkbox" checked>
+                      <span class="toggle-track"><span class="toggle-thumb"></span></span>
+                      Axes
+                    </label>
+                    <label class="figure-toggle">
+                      <input aria-label="Show plot frame" data-figure-frame type="checkbox">
+                      <span class="toggle-track"><span class="toggle-thumb"></span></span>
+                      Frame
+                    </label>
+                    <label class="figure-toggle">
+                      <input aria-label="Show graph legend" data-figure-legend type="checkbox">
+                      <span class="toggle-track"><span class="toggle-thumb"></span></span>
+                      Legend
+                    </label>
+                  </div>
+                </div>
+              </section>
+              <section id="figure-tab-axes" role="tabpanel" aria-labelledby="figure-tab-axes" hidden>
+                <div class="figure-panel-section">
+                  <h3>Scale</h3>
+                  <div class="figure-control-row">
+                    <label>
+                      X axis
+                      <select aria-label="X axis scale" data-figure-scale="x">
+                        <option value="linear">Linear</option>
+                        <option value="log">Log</option>
+                        <option value="symlog">Symlog</option>
+                      </select>
+                    </label>
+                    <label>
+                      Y axis
+                      <select aria-label="Y axis scale" data-figure-scale="y">
+                        <option value="linear">Linear</option>
+                        <option value="log">Log</option>
+                        <option value="symlog">Symlog</option>
+                      </select>
+                    </label>
+                  </div>
+                </div>
+                <div class="figure-panel-section">
+                  <h3>Ticks</h3>
+                  <div class="figure-control-row">
+                    <label>
+                      Direction
+                      <select aria-label="Axis tick direction" data-figure-ticks>
+                        <option value="none">None</option>
+                        <option value="outside">Outside</option>
+                        <option value="inside">Inside</option>
+                      </select>
+                    </label>
+                  </div>
+                  <div class="figure-control-row">
+                    <label class="figure-toggle">
+                      <input aria-label="Show X minor ticks" data-figure-x-minor-ticks type="checkbox">
+                      <span class="toggle-track"><span class="toggle-thumb"></span></span>
+                      X minor ticks
+                    </label>
+                    <label class="figure-toggle">
+                      <input aria-label="Show Y minor ticks" data-figure-y-minor-ticks type="checkbox">
+                      <span class="toggle-track"><span class="toggle-thumb"></span></span>
+                      Y minor ticks
+                    </label>
+                  </div>
+                  <div class="figure-control-row">
+                    <label>
+                      Minor count
+                      <input aria-label="Minor tick count (subdivisions per major interval)" data-figure-minor-tick-count type="number" min="1" max="10" value="4">
+                    </label>
+                  </div>
+                  <div class="figure-control-row">
+                    <label>
+                      X tick format
+                      <select aria-label="X axis tick format" data-figure-x-tick-format>
+                        <option value="auto">Auto</option>
+                        <option value="scientific">Scientific</option>
+                        <option value="fixed">Fixed</option>
+                      </select>
+                    </label>
+                    <label>
+                      Y tick format
+                      <select aria-label="Y axis tick format" data-figure-y-tick-format>
+                        <option value="auto">Auto</option>
+                        <option value="scientific">Scientific</option>
+                        <option value="fixed">Fixed</option>
+                      </select>
+                    </label>
+                  </div>
+                  <div class="figure-control-row">
+                    <label>
+                      X precision
+                      <input aria-label="X axis tick precision (decimal places for fixed format)" data-figure-x-tick-precision type="number" min="0" max="10" value="2">
+                    </label>
+                    <label>
+                      Y precision
+                      <input aria-label="Y axis tick precision (decimal places for fixed format)" data-figure-y-tick-precision type="number" min="0" max="10" value="2">
+                    </label>
+                  </div>
+                  <div class="figure-control-row">
+                    <label>
+                      X positions
+                      <input aria-label="X axis custom tick positions (comma-separated)" data-figure-x-tick-positions type="text" placeholder="e.g., -2, -1, 0, 1, 2">
+                    </label>
+                    <label>
+                      Y positions
+                      <input aria-label="Y axis custom tick positions (comma-separated)" data-figure-y-tick-positions type="text" placeholder="e.g., -1, 0, 1">
+                    </label>
+                  </div>
+                  <p class="figure-help-text">Custom positions override automatic ticks. Use with Fixed format for precise control.</p>
+                </div>
+              </section>
+              <section id="figure-tab-spines" role="tabpanel" aria-labelledby="figure-tab-spines" hidden>
+                <div class="figure-panel-section">
+                  <h3>Spine Visibility</h3>
+                  <p class="figure-help-text">Control each spine independently. Frame shows all four; uncheck Frame for custom spine layouts.</p>
+                  <div class="figure-spine-grid">
+                    <label class="figure-spine-toggle">
+                      <input aria-label="Show bottom spine" data-figure-spine-bottom type="checkbox">
+                      <span class="spine-icon" data-spine="bottom" aria-hidden="true"></span>
+                      <span>Bottom</span>
+                    </label>
+                    <label class="figure-spine-toggle">
+                      <input aria-label="Show top spine" data-figure-spine-top type="checkbox">
+                      <span class="spine-icon" data-spine="top" aria-hidden="true"></span>
+                      <span>Top</span>
+                    </label>
+                    <label class="figure-spine-toggle">
+                      <input aria-label="Show left spine" data-figure-spine-left type="checkbox">
+                      <span class="spine-icon" data-spine="left" aria-hidden="true"></span>
+                      <span>Left</span>
+                    </label>
+                    <label class="figure-spine-toggle">
+                      <input aria-label="Show right spine" data-figure-spine-right type="checkbox">
+                      <span class="spine-icon" data-spine="right" aria-hidden="true"></span>
+                      <span>Right</span>
+                    </label>
+                  </div>
+                  <div class="figure-spine-presets">
+                    <button type="button" data-spine-preset="frame" aria-label="Show all spines (Frame)">Frame</button>
+                    <button type="button" data-spine-preset="axes" aria-label="Bottom and left only (Axes)">Axes</button>
+                    <button type="button" data-spine-preset="none" aria-label="Hide all spines">None</button>
+                  </div>
+                </div>
+              </section>
+              <section id="figure-tab-colorbar" role="tabpanel" aria-labelledby="figure-tab-colorbar" hidden>
+                <div class="figure-panel-section">
+                  <h3>Normalization</h3>
+                  <div class="figure-control-row">
+                    <label>
+                      Type
+                      <select aria-label="Colorbar normalization" data-figure-colorbar-normalization>
+                        <option value="linear">Linear</option>
+                        <option value="log">Log (positive data)</option>
+                        <option value="symlog">Symlog</option>
+                        <option value="power">Power</option>
+                      </select>
+                    </label>
+                  </div>
+                  <div class="figure-control-row" data-colorbar-power>
+                    <label>
+                      Gamma
+                      <input aria-label="Colorbar gamma (power normalization)" data-figure-colorbar-gamma type="number" min="0.1" max="10" step="0.1" value="1">
+                    </label>
+                  </div>
+                  <div class="figure-control-row">
+                    <label>
+                      Extend
+                      <select aria-label="Colorbar extend for out-of-range values" data-figure-colorbar-extend>
+                        <option value="neither">Neither</option>
+                        <option value="both">Both</option>
+                        <option value="min">Min</option>
+                        <option value="max">Max</option>
+                      </select>
+                    </label>
+                  </div>
+                  <p class="figure-help-text">Applies to heatmaps, pcolormesh, contours, hexbin, spectrograms, quiver/stream. Log requires positive data. Gamma only for Power.</p>
+                </div>
+              </section>
+              <section id="figure-tab-styles" role="tabpanel" aria-labelledby="figure-tab-styles" hidden>
+                <div class="figure-panel-section">
+                  <h3>Saved Styles</h3>
+                  <div class="figure-control-row">
+                    <label>
+                      Style
+                      <select aria-label="Saved figure style" data-style-preset>
+                        <option value="">Choose style…</option>
+                      </select>
+                    </label>
+                  </div>
+                  <div class="figure-control-row">
+                    <label>
+                      Name
+                      <input aria-label="Figure style name" data-style-name type="text" maxlength="48" placeholder="My publication style">
+                    </label>
+                  </div>
+                  <div class="figure-control-row">
+                    <button type="button" data-save-style class="figure-primary-button">Save style</button>
+                    <button type="button" data-clear-styles class="figure-secondary-button">Clear all</button>
+                  </div>
+                  <p class="figure-help-text">Styles save all figure settings including axes, spines, colorbar, and theme. Stored locally in your browser.</p>
+                </div>
+              </section>
+            </div>
           </div>
           <div class="dimension-controls">
             <button type="button" class="dimension-toggle" aria-pressed="false">3D</button>
@@ -458,10 +755,19 @@ const sidebarResizer = requiredElement<HTMLElement>(app, ".sidebar-resizer");
 const canvas = requiredElement<HTMLCanvasElement>(app, ".plot-canvas");
 const threeContainer = requiredElement<HTMLElement>(app, ".plot-3d");
 const status = requiredElement<HTMLElement>(app, ".engine-status");
+const appearanceToggle = requiredElement<HTMLButtonElement>(app, ".appearance-toggle");
+const appearanceToggleLabel = requiredElement<HTMLElement>(
+  appearanceToggle,
+  ".appearance-toggle-label",
+);
 const dslToggle = requiredElement<HTMLButtonElement>(app, ".dsl-toggle");
 const dslToggleState = requiredElement<HTMLElement>(dslToggle, ".dsl-toggle-state");
 const dslPanel = requiredElement<HTMLElement>(app, ".dsl-editor");
 const dslSource = requiredElement<HTMLTextAreaElement>(app, "#dsl-source");
+const dslCodeEditorHost = requiredElement<HTMLElement>(app, "#dsl-code-editor");
+const dslExampleButtons = Array.from(
+  app.querySelectorAll<HTMLButtonElement>("[data-dsl-example]"),
+);
 const dslCompileButton = requiredElement<HTMLButtonElement>(app, ".dsl-compile");
 const dslDiagnostics = requiredElement<HTMLElement>(app, ".dsl-diagnostics");
 const dslSliders = requiredElement<HTMLElement>(app, ".dsl-sliders");
@@ -501,11 +807,32 @@ const figureScaleInputs = {
   x: requiredElement<HTMLSelectElement>(app, '[data-figure-scale="x"]'),
   y: requiredElement<HTMLSelectElement>(app, '[data-figure-scale="y"]'),
 };
+const figureXTickPositionsInput = requiredElement<HTMLInputElement>(app, "[data-figure-x-tick-positions]");
+const figureYTickPositionsInput = requiredElement<HTMLInputElement>(app, "[data-figure-y-tick-positions]");
+const figureXTickFormatInput = requiredElement<HTMLSelectElement>(app, "[data-figure-x-tick-format]");
+const figureYTickFormatInput = requiredElement<HTMLSelectElement>(app, "[data-figure-y-tick-format]");
+const figureXTickPrecisionInput = requiredElement<HTMLInputElement>(app, "[data-figure-x-tick-precision]");
+const figureYTickPrecisionInput = requiredElement<HTMLInputElement>(app, "[data-figure-y-tick-precision]");
+const figureXMinorTicksInput = requiredElement<HTMLInputElement>(app, "[data-figure-x-minor-ticks]");
+const figureYMinorTicksInput = requiredElement<HTMLInputElement>(app, "[data-figure-y-minor-ticks]");
+const figureMinorTickCountInput = requiredElement<HTMLInputElement>(app, "[data-figure-minor-tick-count]");
+const figureSpineBottomInput = requiredElement<HTMLInputElement>(app, "[data-figure-spine-bottom]");
+const figureSpineTopInput = requiredElement<HTMLInputElement>(app, "[data-figure-spine-top]");
+const figureSpineLeftInput = requiredElement<HTMLInputElement>(app, "[data-figure-spine-left]");
+const figureSpineRightInput = requiredElement<HTMLInputElement>(app, "[data-figure-spine-right]");
+const figureColorbarNormalizationInput = requiredElement<HTMLSelectElement>(app, "[data-figure-colorbar-normalization]");
+const figureColorbarGammaInput = requiredElement<HTMLInputElement>(app, "[data-figure-colorbar-gamma]");
+const figureColorbarExtendInput = requiredElement<HTMLSelectElement>(app, "[data-figure-colorbar-extend]");
 const figureSizeInputs = {
   width: requiredElement<HTMLInputElement>(app, '[data-figure-size="width"]'),
   height: requiredElement<HTMLInputElement>(app, '[data-figure-size="height"]'),
 };
-const figureControls = requiredElement<HTMLElement>(app, ".figure-controls");
+const figurePanel = requiredElement<HTMLElement>(app, ".figure-panel");
+const figureTabButtons = Array.from(app.querySelectorAll<HTMLButtonElement>("[data-figure-tab]"));
+const figureTabPanels = Array.from(app.querySelectorAll<HTMLElement>("[role=tabpanel]"));
+const figureSpinePresetButtons = Array.from(app.querySelectorAll<HTMLButtonElement>("[data-spine-preset]"));
+const figureColorbarPowerRow = requiredElement<HTMLElement>(app, "[data-colorbar-power]");
+const figureControls = figurePanel;
 let savedFigureStyles: FigureStylePreset[] = [];
 const importDataButton = requiredElement<HTMLButtonElement>(app, ".import-data-button");
 const dataFileInput = requiredElement<HTMLInputElement>(app, ".data-file-input");
@@ -514,6 +841,14 @@ const importedDataStatus = requiredElement<HTMLElement>(app, ".imported-data-sta
 const importedDataPreview = requiredElement<HTMLElement>(app, ".imported-data-preview");
 const xDataColumn = requiredElement<HTMLSelectElement>(app, '[aria-label="X data column"]');
 const yDataColumn = requiredElement<HTMLSelectElement>(app, '[aria-label="Y data column"]');
+const y2DataColumn = requiredElement<HTMLSelectElement>(
+  app,
+  '[aria-label="Second Y data column"]',
+);
+const categoryDataColumn = requiredElement<HTMLSelectElement>(
+  app,
+  '[aria-label="Category label column"]',
+);
 const thirdDataColumn = requiredElement<HTMLSelectElement>(
   app,
   '[aria-label="Third data column"]',
@@ -522,12 +857,45 @@ const zDataColumn = requiredElement<HTMLSelectElement>(app, '[aria-label="Z data
 const uDataColumn = requiredElement<HTMLSelectElement>(app, '[aria-label="U data column"]');
 const vDataColumn = requiredElement<HTMLSelectElement>(app, '[aria-label="V data column"]');
 const fieldColumnControls = Array.from(app.querySelectorAll<HTMLElement>(".imported-field-column"));
+const zFieldColumnControl = requiredElement<HTMLElement>(app, ".imported-z-column");
+const uFieldColumnControl = requiredElement<HTMLElement>(app, ".imported-u-column");
+const vFieldColumnControl = requiredElement<HTMLElement>(app, ".imported-v-column");
 const thirdColumnControl = requiredElement<HTMLElement>(app, ".imported-third-column");
+const secondYColumnControl = requiredElement<HTMLElement>(app, ".imported-second-y-column");
+const categoryColumnControl = requiredElement<HTMLElement>(app, ".imported-category-column");
 const importedPlotType = requiredElement<HTMLSelectElement>(
   app,
   '[aria-label="Imported data plot type"]',
 );
 const importedStepControl = requiredElement<HTMLElement>(app, ".imported-step-control");
+const importedHistogramWeightControl = requiredElement<HTMLElement>(
+  app,
+  ".imported-histogram-weight",
+);
+const importedHistogramWeightColumn = requiredElement<HTMLSelectElement>(
+  app,
+  '[aria-label="Histogram weight column"]',
+);
+const importedHistogramControls = Array.from(
+  app.querySelectorAll<HTMLElement>(".imported-histogram-option"),
+);
+const importedHistogramCumulative = requiredElement<HTMLInputElement>(
+  app,
+  ".imported-histogram-cumulative",
+);
+const importedHistogramDensity = requiredElement<HTMLInputElement>(
+  app,
+  ".imported-histogram-density",
+);
+const importedConfidenceControl = requiredElement<HTMLElement>(
+  app,
+  ".imported-confidence-control",
+);
+const importedConfidenceLevel = requiredElement<HTMLSelectElement>(
+  app,
+'[aria-label="Confidence ellipse coverage"]',
+);
+const importedDataSummary = requiredElement<HTMLElement>(app, ".imported-data-summary");
 const importedStepWhere = requiredElement<HTMLSelectElement>(
   app,
   '[aria-label="Step position"]',
@@ -552,12 +920,128 @@ const mobileViewButtons = Array.from(
 );
 const mobileViewport = window.matchMedia("(max-width: 760px)");
 let mobileView: "graph" | "expressions" = "graph";
+const appearanceMedia = window.matchMedia("(prefers-color-scheme: dark)");
+let appearancePreference: InterfaceThemePreference = "system";
+let activeAppearance: InterfaceTheme = appearanceMedia.matches ? "dark" : "light";
+let updateGraphAppearance: ((dark: boolean) => void) | undefined;
+
+function applyAppearance(theme: InterfaceTheme): void {
+  activeAppearance = theme;
+  document.documentElement.dataset.interfaceTheme = theme;
+  appearanceToggle.setAttribute("aria-pressed", String(theme === "dark"));
+  appearanceToggle.title = `Switch to ${theme === "dark" ? "light" : "dark"} mode`;
+  appearanceToggle.setAttribute(
+    "aria-label",
+    `Switch to ${theme === "dark" ? "light" : "dark"} mode`,
+  );
+  appearanceToggleLabel.textContent = theme === "dark" ? "Light" : "Dark";
+  figureThemeInput.title = theme === "dark"
+    ? "Dark mode automatically uses the Night graph palette. Your selected graph theme returns in light mode."
+    : "";
+  updateGraphAppearance?.(theme === "dark");
+}
+
+try {
+  appearancePreference = parseInterfaceThemePreference(
+    window.localStorage.getItem("notebooks-calculator-interface-theme"),
+  );
+} catch (error) {
+  status.textContent = error instanceof Error
+    ? `Appearance preference could not be read: ${error.message}`
+    : "Appearance preference could not be read.";
+  status.classList.add("status-error");
+}
+applyAppearance(resolveInterfaceTheme(
+  appearancePreference,
+  appearanceMedia.matches ? "dark" : "light",
+));
+
+appearanceMedia.addEventListener("change", (event) => {
+  if (appearancePreference === "system") {
+    applyAppearance(event.matches ? "dark" : "light");
+  }
+});
+
+appearanceToggle.addEventListener("click", () => {
+  const nextTheme: InterfaceTheme = activeAppearance === "dark" ? "light" : "dark";
+  appearancePreference = nextTheme;
+  applyAppearance(nextTheme);
+  try {
+    window.localStorage.setItem("notebooks-calculator-interface-theme", nextTheme);
+  } catch (error) {
+    status.textContent = error instanceof Error
+      ? `Appearance changed but could not be saved: ${error.message}`
+      : "Appearance changed but could not be saved.";
+    status.classList.add("status-error");
+  }
+});
 
 let nextId = 1;
 const rows: ExpressionRow[] = [];
 const dslSliderControls = new Map<string, SliderControl>();
+const convertedSliderBounds = new Map<
+  string,
+  { min: number; max: number; step?: number }
+>();
+const expressionSliderValues = new Map<string, number>();
+let dslCodeEditorPromise: Promise<DslEditorController> | undefined;
+let retainedDslSource: string | undefined;
+let expressionModeBaseline: string | undefined;
+let dslConversionLimitations: string[] = [];
+
+async function ensureDslCodeEditor(): Promise<DslEditorController> {
+  if (dslCodeEditorPromise) return dslCodeEditorPromise;
+  dslCodeEditorPromise = import("./dsl-editor")
+    .then(({ createDslEditor }) =>
+      createDslEditor(
+        dslCodeEditorHost,
+        dslSource.value,
+        (source) => {
+          dslSource.value = source;
+        },
+        explainDslDiagnostic,
+      )
+    )
+    .catch((error: unknown) => {
+      dslCodeEditorPromise = undefined;
+      throw error;
+    });
+  return dslCodeEditorPromise;
+}
+
+const dslExamples: Record<string, string> = {
+  curve: "@curve: y=sin(x)",
+  slider: "@a [slider=(-5,5,0.1)]: a=1\n@curve: y=a\\sin(x)",
+  parametric:
+    "@circle [parametricDomain=(0,2\\pi), color=#4d7f58]: \\left(3+\\cos(t),3+\\sin(t)\\right)",
+  polar: "@rose [polarDomain=(0,2\\pi), color=#8a63aa]: r=2\\cos(3\\theta)",
+  table:
+    "%table samples\n  col latex=x_1 values=(-2,-1,0,1,2) points lines\n  col latex=y_1 values=(4,1,0,1,4) color=#8a63aa",
+  view: "%view x=(-10,10) y=(-6,6)",
+};
+
+function reportDslEditorLoadError(error: unknown): void {
+  status.textContent = error instanceof Error
+    ? `DSL editor could not load: ${error.message}`
+    : "DSL editor could not load.";
+  status.classList.add("status-error");
+}
+
+for (const button of dslExampleButtons) {
+  button.addEventListener("click", async () => {
+    const example = dslExamples[button.dataset.dslExample ?? ""];
+    if (!example) return;
+    try {
+      const editor = await ensureDslCodeEditor();
+      editor.insertSnippet(example);
+    } catch (error) {
+      reportDslEditorLoadError(error);
+    }
+  });
+}
 let animationChoices: AnimationSliderChoice[] = [];
 let isGifExporting = false;
+let activeSliderPlayback: { control: SliderControl; timer: number } | undefined;
 expressionList.inert = true;
 expressionList.setAttribute("aria-busy", "true");
 let mathLivePromise: Promise<boolean> | undefined;
@@ -573,6 +1057,12 @@ function ensureMathLive(): Promise<boolean> {
     .then(async () => {
       await customElements.whenDefined("math-field");
       rows.forEach((row, index) => {
+        if (
+          Object.prototype.hasOwnProperty.call(row.field, "value") &&
+          !Reflect.deleteProperty(row.field, "value")
+        ) {
+          throw new Error("MathLive expression field could not be initialized.");
+        }
         row.field.value = initialValues[index] ?? "";
       });
       expressionList.inert = false;
@@ -598,6 +1088,58 @@ const axisScaleInputs = {
   y: requiredElement<HTMLInputElement>(axisScaleControls, '[data-axis-scale="y"]'),
   z: requiredElement<HTMLInputElement>(axisScaleControls, '[data-axis-scale="z"]'),
 };
+
+function renderDslFeedback(diagnostics: DslDiagnostic[]): void {
+  const diagnosticButtons = diagnostics.map((entry) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = `dsl-diagnostic${entry.severity === "warning" ? " is-warning" : ""}`;
+    button.textContent = formatDslDiagnostic(entry);
+    button.setAttribute(
+      "aria-label",
+      `Go to line ${entry.line}, column ${entry.col}: ${entry.code}`,
+    );
+    button.addEventListener("click", () => {
+      if (dslCodeEditorPromise) {
+        void dslCodeEditorPromise
+          .then((editor) => editor.focusDiagnostic(entry.line, entry.col))
+          .catch(reportDslEditorLoadError);
+      }
+    });
+    return button;
+  });
+  const notices = dslConversionLimitations.map((limitation) => {
+    const note = document.createElement("p");
+    note.className = "dsl-conversion-note";
+    note.textContent = limitation;
+    return note;
+  });
+  dslDiagnostics.replaceChildren(...diagnosticButtons, ...notices);
+
+  if (dslCodeEditorPromise) {
+    void dslCodeEditorPromise
+      .then((editor) => editor.setDiagnostics(diagnostics))
+      .catch(reportDslEditorLoadError);
+  }
+
+  const errors = diagnostics.filter((entry) => entry.severity === "error").length;
+  const warnings = diagnostics.length - errors;
+  if (errors) {
+    status.textContent = `DSL has ${errors} error${errors === 1 ? "" : "s"}`;
+    status.classList.add("status-error");
+  } else {
+    const messages = [];
+    if (warnings) messages.push(`${warnings} DSL warning${warnings === 1 ? "" : "s"}`);
+    if (dslConversionLimitations.length) {
+      messages.push(`${dslConversionLimitations.length} conversion note${
+        dslConversionLimitations.length === 1 ? "" : "s"
+      }`);
+    }
+    status.textContent = messages.join("; ");
+    status.classList.remove("status-error");
+  }
+}
+
 const plot = new Plot(
   canvas,
   threeContainer,
@@ -621,20 +1163,7 @@ const plot = new Plot(
     status.classList.add("status-error");
   },
   (diagnostics) => {
-    dslDiagnostics.textContent = diagnostics
-      .map((entry) => `Line ${entry.line}:${entry.col} ${entry.code}: ${entry.message}`)
-      .join("\n");
-    const errors = diagnostics.filter((entry) => entry.severity === "error").length;
-    const warnings = diagnostics.length - errors;
-    if (errors) {
-      status.textContent = `DSL has ${errors} error${errors === 1 ? "" : "s"}`;
-      status.classList.add("status-error");
-    } else {
-      status.textContent = warnings
-        ? `DSL graphed with ${warnings} warning${warnings === 1 ? "" : "s"}`
-        : "";
-      status.classList.remove("status-error");
-    }
+    renderDslFeedback(diagnostics);
   },
   (graph) => {
     renderDslSliders(graph);
@@ -642,6 +1171,8 @@ const plot = new Plot(
   },
   (variables) => renderExpressionSliders(variables),
 );
+updateGraphAppearance = (dark) => plot.setInterfaceTheme(dark);
+plot.setInterfaceTheme(activeAppearance === "dark");
 
 function renderDslSliders(graph: NativeGraphDocument | undefined): void {
   if (isGifExporting && !graph) return;
@@ -655,9 +1186,14 @@ function renderDslSliders(graph: NativeGraphDocument | undefined): void {
     max: expression.sliderBounds.max,
     step: expression.sliderBounds.step,
   }));
-  renderSliders(dslSliders, dslSliderControls, sliders, (name, value) => {
-    plot.setDslVariable(name, value);
-  });
+  renderSliders(
+    dslSliders,
+    dslSliderControls,
+    sliders,
+    (name, value) => plot.setDslVariable(name, value),
+    "dsl",
+    false,
+  );
   updateAnimationControls();
 }
 
@@ -732,14 +1268,38 @@ function renderDslContent(graph: NativeGraphDocument | undefined): void {
 function renderExpressionSliders(
   variables: Array<{ expressionId: string; name: string; value: number }>,
 ): void {
-  if (isGifExporting && variables.length === 0) return;
+  if (variables.length === 0 && (isGifExporting || graphPanel.hidden)) return;
+  const activeNames = new Set(variables.map(({ name }) => name));
+  for (const name of expressionSliderValues.keys()) {
+    if (!activeNames.has(name)) expressionSliderValues.delete(name);
+  }
+  for (const variable of variables) {
+    expressionSliderValues.set(variable.name, variable.value);
+  }
   for (const row of rows) {
     const rowVariables = variables
       .filter((variable) => variable.expressionId === row.id)
-      .map(({ name, value }) => ({ name, value, min: -10, max: 10, step: 0.1 }));
-    renderSliders(row.sliders, row.sliderControls, rowVariables, (name, value) => {
-      plot.setExpressionVariable(name, value);
-    });
+      .map(({ name, value }) => {
+        const bounds = convertedSliderBounds.get(name);
+        return {
+          name,
+          value,
+          min: bounds?.min ?? -10,
+          max: bounds?.max ?? 10,
+          step: bounds?.step ?? 0.1,
+        };
+      });
+    renderSliders(
+      row.sliders,
+      row.sliderControls,
+      rowVariables,
+      (name, value) => {
+        expressionSliderValues.set(name, value);
+        plot.setExpressionVariable(name, value);
+      },
+      "expression",
+      true,
+    );
   }
   updateAnimationControls();
 }
@@ -749,6 +1309,8 @@ function renderSliders(
   controls: Map<string, SliderControl>,
   sliders: SliderItem[],
   onChange: (name: string, value: number) => void,
+  mode: SliderControl["mode"],
+  editableBounds: boolean,
 ): void {
   const controlsMatch =
     sliders.length === controls.size &&
@@ -759,7 +1321,8 @@ function renderSliders(
         control !== undefined &&
         control.min === expression.min &&
         control.max === expression.max &&
-        control.step === step
+        control.step === step &&
+        control.editableBounds === editableBounds
       );
     });
 
@@ -769,15 +1332,25 @@ function renderSliders(
       const value = String(slider.value);
       control.output.textContent = value;
       if (document.activeElement !== control.input) control.input.value = value;
+      if (control.minInput && document.activeElement !== control.minInput) {
+        control.minInput.value = String(control.min);
+      }
+      if (control.maxInput && document.activeElement !== control.maxInput) {
+        control.maxInput.value = String(control.max);
+      }
+      if (control.stepInput && document.activeElement !== control.stepInput) {
+        control.stepInput.value = control.step;
+      }
     }
     return;
   }
 
+  stopSliderPlayback();
   controls.clear();
   container.replaceChildren();
   for (const slider of sliders) {
-    const label = document.createElement("label");
-    label.className = "parameter-slider";
+    const item = document.createElement("div");
+    item.className = "parameter-slider";
     const heading = document.createElement("span");
     heading.className = "parameter-slider-heading";
     const name = document.createElement("strong");
@@ -793,21 +1366,191 @@ function renderSliders(
     input.step = String(slider.step ?? "any");
     input.value = String(slider.value);
     input.setAttribute("aria-label", `${slider.name} slider`);
+
+    const settings = document.createElement("div");
+    settings.className = "parameter-slider-settings";
+    settings.hidden = !editableBounds;
+    const minInput = document.createElement("input");
+    minInput.type = "number";
+    minInput.step = "any";
+    minInput.value = String(slider.min);
+    minInput.setAttribute("aria-label", `${slider.name} lower bound`);
+    const maxInput = document.createElement("input");
+    maxInput.type = "number";
+    maxInput.step = "any";
+    maxInput.value = String(slider.max);
+    maxInput.setAttribute("aria-label", `${slider.name} upper bound`);
+    const stepInput = document.createElement("input");
+    stepInput.type = "number";
+    stepInput.min = "0";
+    stepInput.step = "any";
+    stepInput.value = String(slider.step ?? "");
+    stepInput.setAttribute("aria-label", `${slider.name} step`);
+    for (const [labelText, control] of [
+      ["Min", minInput],
+      ["Max", maxInput],
+      ["Step", stepInput],
+    ] as const) {
+      const field = document.createElement("label");
+      field.append(document.createTextNode(labelText), control);
+      settings.append(field);
+    }
+
+    const rangeDescription = document.createElement("span");
+    rangeDescription.className = "parameter-slider-range";
+    rangeDescription.hidden = editableBounds;
+
+    const actions = document.createElement("div");
+    actions.className = "parameter-slider-actions";
+    const playButton = document.createElement("button");
+    playButton.type = "button";
+    playButton.className = "parameter-slider-play";
+    playButton.textContent = "Play";
+    playButton.setAttribute("aria-pressed", "false");
+    playButton.setAttribute("aria-label", `Play ${slider.name} animation`);
+    const speedInput = document.createElement("select");
+    speedInput.className = "parameter-slider-speed";
+    speedInput.setAttribute("aria-label", `${slider.name} animation speed`);
+    speedInput.replaceChildren(
+      ...[
+        ["0.5", "0.5×"],
+        ["1", "1×"],
+        ["2", "2×"],
+        ["4", "4×"],
+      ].map(([value, label]) => new Option(label, value)),
+    );
+    actions.append(playButton, speedInput);
+
+    const control: SliderControl = {
+      name: slider.name,
+      mode,
+      input,
+      output,
+      playButton,
+      speedInput,
+      editableBounds,
+      ...(editableBounds ? { minInput, maxInput, stepInput } : {}),
+      min: slider.min,
+      max: slider.max,
+      step: String(slider.step ?? "any"),
+    };
+
     input.addEventListener("input", () => {
       output.textContent = input.value;
       onChange(slider.name, input.valueAsNumber);
       status.classList.remove("status-error");
     });
-    label.append(heading, input);
-    container.append(label);
-    controls.set(slider.name, {
-      input,
-      output,
-      min: slider.min,
-      max: slider.max,
-      step: String(slider.step ?? "any"),
+    playButton.addEventListener("click", () => toggleSliderPlayback(control));
+    speedInput.addEventListener("change", () => {
+      if (activeSliderPlayback?.control === control) startSliderPlayback(control);
     });
+    if (editableBounds) {
+      const commitBounds = () => {
+        const min = minInput.valueAsNumber;
+        const max = maxInput.valueAsNumber;
+        const step = stepInput.valueAsNumber;
+        const error = validateSliderBounds(min, max, step);
+        if (error) {
+          for (const field of [minInput, maxInput, stepInput]) {
+            field.setAttribute("aria-invalid", "true");
+            field.setCustomValidity(error);
+          }
+          status.textContent = `Slider ${slider.name}: ${error}`;
+          status.classList.add("status-error");
+          return;
+        }
+
+        for (const field of [minInput, maxInput, stepInput]) {
+          field.removeAttribute("aria-invalid");
+          field.setCustomValidity("");
+        }
+        control.min = min;
+        control.max = max;
+        control.step = String(step);
+        input.min = String(min);
+        input.max = String(max);
+        input.step = String(step);
+        const boundedValue = Math.min(max, Math.max(min, input.valueAsNumber));
+        const alignedValue = min + Math.round((boundedValue - min) / step) * step;
+        const value = Number(Math.min(max, Math.max(min, alignedValue)).toPrecision(12));
+        input.value = String(value);
+        output.textContent = input.value;
+        convertedSliderBounds.set(slider.name, { min, max, step });
+        onChange(slider.name, value);
+        status.textContent = "";
+        status.classList.remove("status-error");
+        updateAnimationControls();
+      };
+      minInput.addEventListener("change", commitBounds);
+      maxInput.addEventListener("change", commitBounds);
+      stepInput.addEventListener("change", commitBounds);
+      for (const field of [minInput, maxInput, stepInput]) {
+        field.addEventListener("input", () => {
+          field.removeAttribute("aria-invalid");
+          field.setCustomValidity("");
+        });
+      }
+    }
+
+    rangeDescription.textContent =
+      `Range ${slider.min} to ${slider.max}; step ${slider.step ?? "auto"}`;
+    item.append(heading, input, settings, rangeDescription, actions);
+    container.append(item);
+    controls.set(slider.name, control);
   }
+}
+
+function stopSliderPlayback(control?: SliderControl): void {
+  if (!activeSliderPlayback || (control && activeSliderPlayback.control !== control)) return;
+  window.clearInterval(activeSliderPlayback.timer);
+  activeSliderPlayback.control.playButton.textContent = "Play";
+  activeSliderPlayback.control.playButton.setAttribute("aria-pressed", "false");
+  activeSliderPlayback.control.playButton.setAttribute(
+    "aria-label",
+    `Play ${activeSliderPlayback.control.name} animation`,
+  );
+  activeSliderPlayback = undefined;
+}
+
+function startSliderPlayback(control: SliderControl): void {
+  stopSliderPlayback();
+  if (isGifExporting) return;
+
+  control.playButton.textContent = "Pause";
+  control.playButton.setAttribute("aria-pressed", "true");
+  control.playButton.setAttribute(
+    "aria-label",
+    `Pause ${control.name} animation`,
+  );
+  const speed = Number(control.speedInput.value);
+  const interval = Math.max(30, Math.round(120 / speed));
+  const timer = window.setInterval(() => {
+    const step = control.step === "any"
+      ? (control.max - control.min) / 100
+      : Number(control.step);
+    try {
+      control.input.value = String(
+        nextSliderValue(control.input.valueAsNumber, {
+          min: control.min,
+          max: control.max,
+          step,
+        }),
+      );
+      control.input.dispatchEvent(new Event("input", { bubbles: true }));
+    } catch (error) {
+      stopSliderPlayback(control);
+      status.textContent = error instanceof Error
+        ? error.message
+        : "Slider animation stopped because its range is invalid.";
+      status.classList.add("status-error");
+    }
+  }, interval);
+  activeSliderPlayback = { control, timer };
+}
+
+function toggleSliderPlayback(control: SliderControl): void {
+  if (activeSliderPlayback?.control === control) stopSliderPlayback(control);
+  else startSliderPlayback(control);
 }
 
 function updateAnimationControls(): void {
@@ -828,6 +1571,12 @@ function updateAnimationControls(): void {
         name,
         control,
       }));
+  if (
+    activeSliderPlayback &&
+    !animationChoices.some((choice) => choice.control === activeSliderPlayback?.control)
+  ) {
+    stopSliderPlayback();
+  }
   animationSliderInput.replaceChildren(
     ...animationChoices.map((choice, index) => new Option(choice.label, String(index))),
   );
@@ -871,6 +1620,45 @@ function updateAxisAppearance(): void {
     tickDirection,
     showLegend: figureLegendInput.checked,
   });
+  updateAdvancedAxisOptions();
+}
+
+function updateAdvancedAxisOptions(): void {
+  const parsePositions = (value: string): number[] | undefined => {
+    if (!value.trim()) return undefined;
+    return value.split(",").map((s) => parseFloat(s.trim())).filter((n) => Number.isFinite(n));
+  };
+  plot.setXAxisOptions({
+    tickPositions: parsePositions(figureXTickPositionsInput.value),
+    tickFormatter: figureXTickFormatInput.value as "auto" | "scientific" | "fixed",
+    tickPrecision: parseInt(figureXTickPrecisionInput.value, 10) || 0,
+    minorTicks: figureXMinorTicksInput.checked,
+    minorTickCount: parseInt(figureMinorTickCountInput.value, 10) || 4,
+  });
+  plot.setYAxisOptions({
+    tickPositions: parsePositions(figureYTickPositionsInput.value),
+    tickFormatter: figureYTickFormatInput.value as "auto" | "scientific" | "fixed",
+    tickPrecision: parseInt(figureYTickPrecisionInput.value, 10) || 0,
+    minorTicks: figureYMinorTicksInput.checked,
+    minorTickCount: parseInt(figureMinorTickCountInput.value, 10) || 4,
+  });
+}
+
+function updateSpineOptions(): void {
+  const spines = [];
+  if (figureSpineBottomInput.checked) spines.push({ side: "bottom" as const, visible: true });
+  if (figureSpineTopInput.checked) spines.push({ side: "top" as const, visible: true });
+  if (figureSpineLeftInput.checked) spines.push({ side: "left" as const, visible: true });
+  if (figureSpineRightInput.checked) spines.push({ side: "right" as const, visible: true });
+  plot.setSpines(spines);
+}
+
+function updateColorbarOptions(): void {
+  plot.setColorbarOptions({
+    normalization: figureColorbarNormalizationInput.value as "linear" | "log" | "symlog" | "power",
+    gamma: parseFloat(figureColorbarGammaInput.value) || 1,
+    extend: figureColorbarExtendInput.value as "neither" | "both" | "min" | "max",
+  });
 }
 
 function reportStyleError(error: unknown): void {
@@ -912,6 +1700,12 @@ function readFigureTickDirection(): "none" | "inside" | "outside" {
 }
 
 function currentFigureStyle(): Omit<FigureStylePreset, "name"> {
+  const parsePositions = (value: string): number[] => {
+    if (!value.trim()) return [];
+    return value.split(",").map((s) => parseFloat(s.trim())).filter((n) => Number.isFinite(n));
+  };
+  const xAxisPositions = parsePositions(figureXTickPositionsInput.value);
+  const yAxisPositions = parsePositions(figureYTickPositionsInput.value);
   return {
     theme: readFigureTheme(),
     showGrid: figureGridInput.checked,
@@ -919,6 +1713,31 @@ function currentFigureStyle(): Omit<FigureStylePreset, "name"> {
     showFrame: figureFrameInput.checked,
     tickDirection: readFigureTickDirection(),
     showLegend: figureLegendInput.checked,
+    xAxis: {
+      tickPositions: xAxisPositions.length ? xAxisPositions : undefined,
+      tickFormatter: figureXTickFormatInput.value === "auto" ? undefined : figureXTickFormatInput.value as "auto" | "scientific" | "fixed",
+      tickPrecision: parseInt(figureXTickPrecisionInput.value, 10) || undefined,
+      minorTicks: figureXMinorTicksInput.checked || undefined,
+      minorTickCount: parseInt(figureMinorTickCountInput.value, 10) || undefined,
+    },
+    yAxis: {
+      tickPositions: yAxisPositions.length ? yAxisPositions : undefined,
+      tickFormatter: figureYTickFormatInput.value === "auto" ? undefined : figureYTickFormatInput.value as "auto" | "scientific" | "fixed",
+      tickPrecision: parseInt(figureYTickPrecisionInput.value, 10) || undefined,
+      minorTicks: figureYMinorTicksInput.checked || undefined,
+      minorTickCount: parseInt(figureMinorTickCountInput.value, 10) || undefined,
+    },
+    spines: [
+      ...(figureSpineBottomInput.checked ? [{ side: "bottom" as const, visible: true }] : []),
+      ...(figureSpineTopInput.checked ? [{ side: "top" as const, visible: true }] : []),
+      ...(figureSpineLeftInput.checked ? [{ side: "left" as const, visible: true }] : []),
+      ...(figureSpineRightInput.checked ? [{ side: "right" as const, visible: true }] : []),
+    ],
+    colorbar: {
+      normalization: figureColorbarNormalizationInput.value === "linear" ? undefined : figureColorbarNormalizationInput.value as "linear" | "log" | "symlog" | "power",
+      gamma: parseFloat(figureColorbarGammaInput.value) !== 1 ? parseFloat(figureColorbarGammaInput.value) : undefined,
+      extend: figureColorbarExtendInput.value === "neither" ? undefined : figureColorbarExtendInput.value as "neither" | "both" | "min" | "max",
+    },
   };
 }
 
@@ -930,31 +1749,71 @@ function parseAxisScale(value: string): AxisScale {
 function isStatisticalPlotType(
   value: string,
 ): value is
+  | "BAR"
+  | "GROUPED_BAR"
+  | "STACKED_BAR"
+  | "PIE"
+  | "DONUT"
+  | "FILL_BETWEEN"
   | "HISTOGRAM"
   | "BOX"
   | "VIOLIN"
   | "HEXBIN"
+  | "HEATMAP"
+  | "PCOLORMESH"
+  | "TRICONTOURF"
+  | "SPECTROGRAM"
   | "CONTOURF"
+  | "CONTOUR"
   | "QUIVER"
-  | "STREAM" {
-  return value === "HISTOGRAM" || value === "BOX" || value === "VIOLIN" ||
-    value === "HEXBIN" || value === "CONTOURF" || value === "QUIVER" ||
-    value === "STREAM";
+  | "STREAM"
+  | "ERROR_BAND"
+  | "CONFIDENCE_ELLIPSE"
+  | "STACKPLOT"
+  | "EVENTPLOT" {
+  return value === "BAR" || value === "GROUPED_BAR" || value === "STACKED_BAR" ||
+    value === "PIE" || value === "DONUT" || value === "FILL_BETWEEN" ||
+    value === "HISTOGRAM" || value === "BOX" || value === "VIOLIN" ||
+    value === "HEXBIN" || value === "HEATMAP" || value === "PCOLORMESH" ||
+    value === "TRICONTOURF" || value === "SPECTROGRAM" ||
+    value === "CONTOURF" || value === "CONTOUR" || value === "QUIVER" || value === "STREAM" || value === "ERROR_BAND" ||
+    value === "CONFIDENCE_ELLIPSE" || value === "STACKPLOT" || value === "EVENTPLOT";
 }
 
 function syncFigureControls(is3d = dimensionToggle.getAttribute("aria-pressed") === "true"): void {
   const disabled = is3d || !dslPanel.hidden;
-  figureControls.hidden = disabled;
+  figurePanel.hidden = disabled;
   const statisticalPlot = isStatisticalPlotType(importedPlotType.value);
-  const colorizedFieldPlot = importedPlotType.value === "CONTOURF";
+  const colorizedFieldPlot = [
+    "CONTOURF", "CONTOUR", "HEATMAP", "PCOLORMESH", "TRICONTOURF", "SPECTROGRAM",
+  ].includes(importedPlotType.value);
   const colorbarPlot = importedPlotType.value === "HEXBIN" || colorizedFieldPlot;
-  const fieldPlot = colorizedFieldPlot || importedPlotType.value === "QUIVER" ||
+  const vectorFieldPlot = importedPlotType.value === "QUIVER" ||
     importedPlotType.value === "STREAM";
+  const spectrogramPlot = importedPlotType.value === "SPECTROGRAM";
+  const secondYPlot = [
+    "GROUPED_BAR", "STACKED_BAR", "FILL_BETWEEN", "HISTOGRAM", "ERROR_BAND",
+  ].includes(
+    importedPlotType.value,
+  );
+  const histogramPlot = importedPlotType.value === "HISTOGRAM";
+  const confidencePlot = importedPlotType.value === "CONFIDENCE_ELLIPSE";
+  const categoryPlot = [
+    "BAR", "GROUPED_BAR", "STACKED_BAR", "PIE", "DONUT",
+  ].includes(importedPlotType.value);
   const ternaryPlot = importedPlotType.value === "TERNARY" ||
     importedPlot?.tableSeries?.some((series) => series.coordinateType === "TERNARY") === true;
+  const polarPlot = importedPlotType.value === "POLAR" ||
+    importedPlot?.tableSeries?.some((series) => series.coordinateType === "POLAR") === true;
   for (const control of [
     importedPlotType,
     importedStepWhere,
+    y2DataColumn,
+    importedHistogramWeightColumn,
+    importedHistogramCumulative,
+    importedHistogramDensity,
+    importedConfidenceLevel,
+    categoryDataColumn,
     importedShowPoints,
     importedPointStyle,
     importedPointSize,
@@ -973,30 +1832,60 @@ function syncFigureControls(is3d = dimensionToggle.getAttribute("aria-pressed") 
       importedShowPoints,
       importedPointStyle,
       importedPointSize,
-      importedColorBy,
     ]) {
-      control.disabled = true;
-      control.title = "Marker styling is unavailable for statistical plots.";
+      control.disabled = disabled || !confidencePlot;
+      control.title = disabled
+        ? "Imported plotting is available only in 2D expression mode."
+        : confidencePlot
+          ? ""
+          : "Marker styling is unavailable for this statistical plot.";
     }
+    importedColorBy.disabled = true;
+    importedColorBy.title = "Color mapping is unavailable for statistical plots.";
   }
-  for (const control of [zDataColumn, uDataColumn, vDataColumn]) {
-    control.disabled = disabled || !fieldPlot;
-    control.title = fieldPlot
-      ? "Choose columns on a complete rectilinear grid."
+  if (polarPlot) {
+    importedColorBy.disabled = true;
+    importedColorBy.title = "Color mapping is unavailable for polar coordinates.";
+  }
+  zDataColumn.disabled = disabled || !colorizedFieldPlot || spectrogramPlot;
+  zDataColumn.title = importedPlotType.value === "TRICONTOURF"
+    ? "Choose scattered, distinct X/Y coordinates and a numeric Z column."
+    : colorizedFieldPlot && !spectrogramPlot
+    ? "Choose Z values for the selected scalar field."
+    : "";
+  uDataColumn.disabled = disabled || !vectorFieldPlot;
+  vDataColumn.disabled = disabled || !vectorFieldPlot;
+  for (const control of [uDataColumn, vDataColumn]) {
+    control.title = vectorFieldPlot
+      ? "Choose vector components on a complete rectilinear grid."
       : "";
   }
   importedColorMap.disabled = disabled ||
     (statisticalPlot && !colorbarPlot) ||
+    polarPlot ||
     (!colorbarPlot && importedColorBy.value === "NONE");
   importedShowColorbar.disabled = disabled ||
     (statisticalPlot && !colorbarPlot) ||
+    polarPlot ||
     (!colorbarPlot && importedColorBy.value === "NONE");
   for (const input of Object.values(figureScaleInputs)) {
-    input.disabled = disabled || ternaryPlot;
-    input.title = ternaryPlot
-      ? "Ternary plots use a fixed linear axis range."
+    input.disabled = disabled || ternaryPlot || polarPlot;
+    input.title = ternaryPlot || polarPlot
+      ? "Ternary and polar plots use fixed linear axes."
       : "";
   }
+  y2DataColumn.disabled = disabled || !secondYPlot;
+  importedHistogramWeightColumn.disabled = disabled || !histogramPlot;
+  importedHistogramCumulative.disabled = disabled || !histogramPlot;
+  importedHistogramDensity.disabled = disabled || !histogramPlot;
+  importedConfidenceLevel.disabled = disabled || !confidencePlot;
+  categoryDataColumn.disabled = disabled || !categoryPlot;
+  secondYColumnControl.hidden = !secondYPlot;
+  importedHistogramWeightControl.hidden = !histogramPlot;
+  for (const control of importedHistogramControls) control.hidden = !histogramPlot;
+  importedConfidenceControl.hidden = !confidencePlot;
+  categoryColumnControl.hidden = !categoryPlot ||
+    (importedTable?.categoryColumns?.length ?? 0) === 0;
   for (const row of rows) {
     row.panel.disabled = disabled;
     for (const control of row.root.querySelectorAll<HTMLInputElement>(
@@ -1053,11 +1942,17 @@ function renderImportedData(table: ImportedTable): void {
   importedDataPanel.hidden = false;
   xDataColumn.replaceChildren();
   yDataColumn.replaceChildren();
+  y2DataColumn.replaceChildren();
+  categoryDataColumn.replaceChildren();
   thirdDataColumn.replaceChildren();
   zDataColumn.replaceChildren();
   uDataColumn.replaceChildren();
   vDataColumn.replaceChildren();
-  const needsRowIndex = table.columns.length === 1 && table.columns[0].name !== "index";
+  importedHistogramWeightColumn.replaceChildren(
+    makeColumnOption("No weights", ""),
+  );
+  const needsRowIndex = Boolean(table.categoryColumns?.length) ||
+    (table.columns.length === 1 && table.columns[0].name !== "index");
   const columns = needsRowIndex
     ? [{
       name: "Row index",
@@ -1069,13 +1964,18 @@ function renderImportedData(table: ImportedTable): void {
     const optionValue = isSyntheticIndex ? "__row_index__" : `column:${column.name}`;
     xDataColumn.append(makeColumnOption(column.name, optionValue));
     yDataColumn.append(makeColumnOption(column.name, optionValue));
+    y2DataColumn.append(makeColumnOption(column.name, optionValue));
     thirdDataColumn.append(makeColumnOption(column.name, optionValue));
     zDataColumn.append(makeColumnOption(column.name, optionValue));
     uDataColumn.append(makeColumnOption(column.name, optionValue));
     vDataColumn.append(makeColumnOption(column.name, optionValue));
+    importedHistogramWeightColumn.append(makeColumnOption(column.name, optionValue));
     if (isSyntheticIndex) xDataColumn.selectedIndex = index;
     if (index === Math.min(1, columns.length - 1)) {
       yDataColumn.selectedIndex = index;
+    }
+    if (index === Math.min(2, columns.length - 1)) {
+      y2DataColumn.selectedIndex = index;
     }
     if (index === Math.min(2, columns.length - 1)) {
       thirdDataColumn.selectedIndex = index;
@@ -1084,20 +1984,31 @@ function renderImportedData(table: ImportedTable): void {
     if (index === Math.min(2, columns.length - 1)) uDataColumn.selectedIndex = index;
     if (index === Math.min(3, columns.length - 1)) vDataColumn.selectedIndex = index;
   }
+  const defaultSecondY = y2DataColumn.selectedIndex === yDataColumn.selectedIndex
+    ? ""
+    : y2DataColumn.value;
+  y2DataColumn.insertBefore(makeColumnOption("Choose a second Y column", ""), y2DataColumn.firstChild);
+  y2DataColumn.value = defaultSecondY;
+  categoryDataColumn.append(makeColumnOption("Use X values", ""));
+  for (const column of table.categoryColumns ?? []) {
+    categoryDataColumn.append(makeColumnOption(column.name, column.name));
+  }
+  if (table.categoryColumns?.length) categoryDataColumn.selectedIndex = 1;
   if (!needsRowIndex) xDataColumn.selectedIndex = 0;
   const skipped = table.ignoredColumns?.length
-    ? ` Text columns skipped: ${table.ignoredColumns.join(", ")}.`
+    ? ` Text columns available for chart labels: ${table.ignoredColumns.join(", ")}.`
     : "";
   importedDataStatus.classList.remove("status-error");
   importedDataStatus.textContent =
     `Loaded ${table.sourceName} with ${table.rowCount} rows.${skipped}`;
+  importedDataSummary.textContent = "";
 
   const preview = document.createElement("table");
   preview.className = "dsl-data-table imported-data-table";
   preview.setAttribute("aria-label", `Preview of ${table.sourceName}`);
   const header = document.createElement("thead");
   const headerRow = document.createElement("tr");
-  for (const column of table.columns) {
+  for (const column of [...table.columns, ...(table.categoryColumns ?? [])]) {
     const cell = document.createElement("th");
     cell.scope = "col";
     cell.textContent = column.name;
@@ -1127,6 +2038,16 @@ function selectedColumnValues(name: string): Array<number | null> {
   }
   const columnName = name.startsWith("column:") ? name.slice("column:".length) : "";
   return importedTable.columns.find((column) => column.name === columnName)?.values ?? [];
+}
+
+function selectedCategoryValues(name: string): string[] {
+  if (!importedTable || !name) return [];
+  return importedTable.categoryColumns?.find((column) => column.name === name)?.values ?? [];
+}
+
+function displayColumnName(value: string): string {
+  if (value === "__row_index__") return "row index";
+  return value.startsWith("column:") ? value.slice("column:".length) : value;
 }
 
 function createTernaryGrid(): NonNullable<PlotExpression["tableSeries"]> {
@@ -1172,19 +2093,54 @@ function createTernaryGrid(): NonNullable<PlotExpression["tableSeries"]> {
 function plotImportedData(): void {
   if (!importedTable) return;
   const plotType = importedPlotType.value;
+  importedDataSummary.textContent = "";
   const statisticalPlot = isStatisticalPlotType(plotType);
-  const contourPlot = plotType === "CONTOURF";
+  const scalarFieldPlot = [
+    "CONTOURF", "CONTOUR", "HEATMAP", "PCOLORMESH", "TRICONTOURF",
+  ].includes(plotType);
+  const spectrogramPlot = plotType === "SPECTROGRAM";
   const vectorPlot = plotType === "QUIVER" || plotType === "STREAM";
-  const fieldPlot = contourPlot || vectorPlot;
+  const fieldPlot = scalarFieldPlot || spectrogramPlot || vectorPlot;
+  const barPlot = ["BAR", "GROUPED_BAR", "STACKED_BAR"].includes(plotType);
+  const groupedBarPlot = plotType === "GROUPED_BAR" || plotType === "STACKED_BAR";
+  const piePlot = plotType === "PIE" || plotType === "DONUT";
+  const fillBetweenPlot = plotType === "FILL_BETWEEN";
+  const errorBandPlot = plotType === "ERROR_BAND";
+  const histogramPlot = plotType === "HISTOGRAM";
+  const histogramComparison = histogramPlot && y2DataColumn.value !== "";
+  const confidenceEllipsePlot = plotType === "CONFIDENCE_ELLIPSE";
+  const twoYPlot = groupedBarPlot || fillBetweenPlot || errorBandPlot;
   const ternaryPlot = plotType === "TERNARY";
   const polarPlot = plotType === "POLAR";
   const wasTernary = importedPlot?.tableSeries?.some(
     (series) => series.coordinateType === "TERNARY",
   ) ?? false;
+  const wasPolar = importedPlot?.tableSeries?.some(
+    (series) => series.coordinateType === "POLAR",
+  ) ?? false;
   const xName = xDataColumn.value;
   const yName = yDataColumn.value;
-  if (xName === yName) {
+  const y2Name = y2DataColumn.value;
+  const weightName = importedHistogramWeightColumn.value;
+  const xLabel = displayColumnName(xName);
+  const yLabel = displayColumnName(yName);
+  const y2Label = displayColumnName(y2Name);
+  const categoryName = categoryDataColumn.value;
+  if (xName === yName && !histogramPlot) {
     importedDataStatus.textContent = "Choose different columns for X and Y.";
+    importedDataStatus.classList.add("status-error");
+    return;
+  }
+  if (
+    (twoYPlot && (!y2Name || y2Name === xName || y2Name === yName)) ||
+    (histogramComparison && (y2Name === xName || y2Name === yName))
+  ) {
+    importedDataStatus.textContent = "Choose a distinct second Y data column.";
+    importedDataStatus.classList.add("status-error");
+    return;
+  }
+  if (histogramPlot && weightName && (weightName === yName || weightName === y2Name)) {
+    importedDataStatus.textContent = "Choose a weight column distinct from the histogram data columns.";
     importedDataStatus.classList.add("status-error");
     return;
   }
@@ -1198,39 +2154,144 @@ function plotImportedData(): void {
     return;
   }
   if (
-    (contourPlot && (zName === xName || zName === yName)) ||
+    (scalarFieldPlot && (zName === xName || zName === yName)) ||
     (vectorPlot &&
       (uName === xName || uName === yName || vName === xName || vName === yName || uName === vName))
   ) {
-    importedDataStatus.textContent = contourPlot
+    importedDataStatus.textContent = scalarFieldPlot
       ? "Choose different columns for X, Y, and Z."
       : "Choose four different columns for X, Y, U, and V.";
     importedDataStatus.classList.add("status-error");
     return;
   }
   if (
-    fieldPlot &&
+    (fieldPlot || polarPlot || barPlot || piePlot || fillBetweenPlot || histogramPlot ||
+      errorBandPlot || confidenceEllipsePlot) &&
     (figureScaleInputs.x.value !== "linear" || figureScaleInputs.y.value !== "linear")
   ) {
-    importedDataStatus.textContent = "Contour and vector field plots require linear X and Y axes.";
+    importedDataStatus.textContent = barPlot
+      ? "Bar plots require linear X and Y axes."
+      : piePlot
+        ? "Pie and donut charts require linear X and Y axes."
+        : fillBetweenPlot
+          ? "Fill-between plots require linear X and Y axes."
+        : histogramPlot
+          ? "Histograms require linear X and Y axes."
+        : errorBandPlot || confidenceEllipsePlot
+          ? "Error bands and confidence ellipses require linear X and Y axes."
+          : polarPlot
+            ? "Polar plots require linear Cartesian axes."
+            : spectrogramPlot
+            ? "Spectrograms require linear time and frequency axes."
+            : scalarFieldPlot
+              ? "Scalar field plots require linear X and Y axes."
+              : "Vector field plots require linear X and Y axes.";
     importedDataStatus.classList.add("status-error");
     return;
   }
   const xValues = selectedColumnValues(xName);
   const yValues = selectedColumnValues(yName);
+  const y2Values = twoYPlot ? selectedColumnValues(y2Name) : [];
+  const comparisonValues = histogramComparison ? selectedColumnValues(y2Name) : [];
+  const weightValues = histogramPlot && weightName ? selectedColumnValues(weightName) : [];
+  const categoryValues = selectedCategoryValues(categoryName);
   const thirdValues = ternaryPlot ? selectedColumnValues(thirdName) : [];
-  const zValues = contourPlot ? selectedColumnValues(zName) : [];
+  const zValues = scalarFieldPlot ? selectedColumnValues(zName) : [];
   const uValues = vectorPlot ? selectedColumnValues(uName) : [];
   const vValues = vectorPlot ? selectedColumnValues(vName) : [];
   const points: Array<{ x: number; y: number }> = [];
+  const secondPoints: Array<{ x: number; y: number }> = [];
+  const categoryLabels: string[] = [];
+  const fillSamples: Array<{ x: number | null; y1: number | null; y2: number | null }> = [];
   const scalarField: Array<{ x: number; y: number; value: number }> = [];
   const vectorField: Array<{ x: number; y: number; u: number; v: number }> = [];
+  const histogramWeights: number[] = [];
+  const histogramComparisonValues: number[] = [];
+  const histogramComparisonWeights: number[] = [];
+  const errorMagnitudes: number[] = [];
   let missingRows = 0;
-  for (let index = 0; index < Math.min(xValues.length, yValues.length); index += 1) {
+  for (let index = 0; index < importedTable.rowCount; index += 1) {
     const x = xValues[index];
     const y = yValues[index];
-    if (x === null || y === null || !Number.isFinite(x) || !Number.isFinite(y)) {
+    const y2 = twoYPlot ? y2Values[index] : null;
+    const histogramComparisonValue = histogramComparison ? comparisonValues[index] : null;
+    const rawWeight = weightName ? weightValues[index] : 1;
+    if (histogramPlot && weightName && (rawWeight === null || rawWeight === undefined)) {
       missingRows += 1;
+      continue;
+    }
+    if (histogramPlot && typeof rawWeight === "number" && rawWeight < 0) {
+      importedDataStatus.textContent =
+        `Histogram weights must be non-negative (row ${index + 2}).`;
+      importedDataStatus.classList.add("status-error");
+      return;
+    }
+    if (
+      histogramComparison &&
+      (typeof histogramComparisonValue !== "number" ||
+        !Number.isFinite(histogramComparisonValue))
+    ) {
+      missingRows += 1;
+      continue;
+    }
+    if (groupedBarPlot) {
+      if (x === null || !Number.isFinite(x)) {
+        missingRows += 1;
+        continue;
+      }
+      const firstValue = y !== null && Number.isFinite(y) ? y : 0;
+      const secondValue = y2 !== null && Number.isFinite(y2) ? y2 : 0;
+      if (y === null || y2 === null) missingRows += 1;
+      points.push({ x, y: firstValue });
+      secondPoints.push({ x, y: secondValue });
+      categoryLabels.push(categoryValues[index] || String(x));
+      continue;
+    }
+    if (fillBetweenPlot) {
+      const validX = x !== null && Number.isFinite(x);
+      const firstValue = y !== null && Number.isFinite(y) ? y : null;
+      const secondValue = y2 !== null && Number.isFinite(y2) ? y2 : null;
+      fillSamples.push({
+        x: validX ? x : null,
+        y1: firstValue,
+        y2: secondValue,
+      });
+      if (!validX || firstValue === null || secondValue === null) missingRows += 1;
+      if (validX) {
+        points.push({ x, y: firstValue ?? 0 });
+        secondPoints.push({ x, y: secondValue ?? 0 });
+      }
+      continue;
+    }
+    if (
+      (plotType !== "HISTOGRAM" && (x === null || !Number.isFinite(x))) ||
+      y === null ||
+      !Number.isFinite(y)
+    ) {
+      missingRows += 1;
+      continue;
+    }
+    if (errorBandPlot) {
+      if (y2 === null || !Number.isFinite(y2) || y2 < 0) {
+        importedDataStatus.textContent =
+          `Error-band sizes must be present, finite, and non-negative (row ${index + 2}).`;
+        importedDataStatus.classList.add("status-error");
+        return;
+      }
+      errorMagnitudes.push(y2);
+    }
+    const pointX = x !== null && Number.isFinite(x) ? x : index;
+    if (histogramPlot) {
+      const weight = typeof rawWeight === "number" ? rawWeight : 1;
+      histogramWeights.push(weight);
+      if (histogramComparison) {
+        histogramComparisonValues.push(Number(histogramComparisonValue));
+        histogramComparisonWeights.push(weight);
+      }
+    }
+    if (piePlot) {
+      points.push({ x: pointX, y });
+      categoryLabels.push(categoryValues[index] || String(pointX));
       continue;
     }
     if (ternaryPlot) {
@@ -1240,7 +2301,7 @@ function plotImportedData(): void {
         continue;
       }
       try {
-        points.push(ternaryToCartesian(x, y, third));
+        points.push(ternaryToCartesian(pointX, y, third));
       } catch (error) {
         importedDataStatus.textContent =
           `${error instanceof Error ? error.message : "Invalid ternary values"} (row ${index + 2}).`;
@@ -1249,7 +2310,7 @@ function plotImportedData(): void {
       }
     } else if (polarPlot) {
       try {
-        points.push(polarToCartesian(x, y));
+        points.push(polarToCartesian(pointX, y));
       } catch (error) {
         importedDataStatus.textContent =
           `${error instanceof Error ? error.message : "Invalid polar values"} (row ${index + 2}).`;
@@ -1257,14 +2318,15 @@ function plotImportedData(): void {
         return;
       }
     } else {
-      points.push({ x, y });
+      points.push({ x: pointX, y });
     }
-    if (contourPlot) {
+    if (barPlot) categoryLabels.push(categoryValues[index] || String(pointX));
+    if (scalarFieldPlot) {
       const value = zValues[index];
       if (value === null || value === undefined || !Number.isFinite(value)) {
         missingRows += 1;
       } else {
-        scalarField.push({ x, y, value });
+        scalarField.push({ x: pointX, y, value });
       }
     } else if (vectorPlot) {
       const u = uValues[index];
@@ -1275,7 +2337,7 @@ function plotImportedData(): void {
       ) {
         missingRows += 1;
       } else {
-        vectorField.push({ x, y, u, v });
+        vectorField.push({ x: pointX, y, u, v });
       }
     }
   }
@@ -1291,15 +2353,27 @@ function plotImportedData(): void {
     "LINE",
     "STEP",
     "STEM",
+    "BAR",
+    "GROUPED_BAR",
+    "STACKED_BAR",
+    "PIE",
+    "DONUT",
+    "FILL_BETWEEN",
     "HISTOGRAM",
     "BOX",
     "VIOLIN",
     "HEXBIN",
+    "HEATMAP",
+    "PCOLORMESH",
+    "TRICONTOURF",
+    "SPECTROGRAM",
     "CONTOURF",
     "QUIVER",
     "STREAM",
     "POLAR",
     "TERNARY",
+    "ERROR_BAND",
+    "CONFIDENCE_ELLIPSE",
   ].includes(plotType)) {
     importedDataStatus.textContent = "Choose a supported plot type.";
     importedDataStatus.classList.add("status-error");
@@ -1311,22 +2385,144 @@ function plotImportedData(): void {
     importedDataStatus.classList.add("status-error");
     return;
   }
+  if (spectrogramPlot) {
+    try {
+      scalarField.push(...buildSpectrogramField(points));
+    } catch (error) {
+      importedDataStatus.textContent = error instanceof Error
+        ? error.message
+        : "The spectrogram could not be calculated.";
+      importedDataStatus.classList.add("status-error");
+      return;
+    }
+  }
   if (statisticalPlot) {
     try {
-      if (contourPlot) {
+      if (plotType === "CONTOURF") {
         buildContourfPlot(scalarField, { color: palette[0], width: 1.5 }, readImportedColorMap());
+      } else if (plotType === "HEATMAP") {
+        buildHeatmapPlot(scalarField, { color: palette[0], width: 1.5 }, readImportedColorMap());
+      } else if (plotType === "PCOLORMESH") {
+        buildPcolormeshPlot(
+          scalarField,
+          { color: palette[0], width: 1.5 },
+          readImportedColorMap(),
+        );
+      } else if (plotType === "TRICONTOURF") {
+        buildTriContourfPlot(
+          scalarField,
+          { color: palette[0], width: 1.5 },
+          readImportedColorMap(),
+        );
+      } else if (spectrogramPlot) {
+        buildSpectrogramPlot(
+          scalarField,
+          { color: palette[0], width: 1.5 },
+          readImportedColorMap(),
+        );
       } else if (vectorPlot) {
         const style = { color: palette[0], width: 1.5 };
         if (plotType === "QUIVER") buildQuiverPlot(vectorField, style);
         else buildStreamPlot(vectorField, style);
+      } else if (groupedBarPlot) {
+        buildGroupedBarPlot(
+          [
+            { points, style: { color: palette[0], width: 1.5 } },
+            { points: secondPoints, style: { color: palette[1], width: 1.5 } },
+          ],
+          plotType === "STACKED_BAR",
+          categoryLabels,
+        );
+      } else if (fillBetweenPlot) {
+        buildFillBetweenPlot(fillSamples, { color: palette[0], width: 1.5 });
+      } else if (histogramPlot) {
+        buildHistogramPlot([
+          {
+            values: points.map((point) => point.y),
+            ...(weightName ? { weights: histogramWeights } : {}),
+            style: { color: palette[0], width: 1.5 },
+          },
+          ...(histogramComparison
+            ? [{
+              values: histogramComparisonValues,
+              weights: histogramComparisonWeights,
+              style: { color: palette[1], width: 1.5 },
+            }]
+            : []),
+        ], 0, {
+          cumulative: importedHistogramCumulative.checked,
+          density: importedHistogramDensity.checked,
+        });
+      } else if (errorBandPlot) {
+        buildErrorBandPlot(points, errorMagnitudes, {
+          color: palette[0],
+          width: 1.5,
+        });
+      } else if (confidenceEllipsePlot) {
+        const confidenceLevel = Number(importedConfidenceLevel.value);
+        if (confidenceLevel !== 0.9 && confidenceLevel !== 0.95 && confidenceLevel !== 0.99) {
+          throw new Error("Choose a supported confidence level.");
+        }
+        buildConfidenceEllipse(points, confidenceLevel, {
+          color: palette[0],
+          width: 1.5,
+        });
+      } else if (plotType === "CONTOUR") {
+        buildContourPlot(scalarField, { color: palette[0], width: 1.5 }, readImportedColorMap());
+      } else if (plotType === "STACKPLOT") {
+        // STACKPLOT expects multiple Y columns - we'll use third, z, u, v as additional series
+        const stackSeries: Array<{ points: SeriesPoint[]; style: FigureStyle }> = [
+          { points, style: { color: palette[0], width: 1.5 } },
+        ];
+        const additionalColumns = [thirdDataColumn, zDataColumn, uDataColumn, vDataColumn];
+        for (let i = 0; i < additionalColumns.length; i += 1) {
+          const colValue = additionalColumns[i].value;
+          if (colValue && colValue !== xName && colValue !== yName && colValue !== y2Name) {
+            const additionalPoints = selectedColumnValues(colValue).map((v, idx) => ({
+              x: points[idx]?.x ?? idx,
+              y: v ?? 0,
+            }));
+            stackSeries.push({
+              points: additionalPoints,
+              style: { color: palette[(i + 1) % palette.length], width: 1.5 },
+            });
+          }
+        }
+        buildStackPlot(stackSeries);
+      } else if (plotType === "EVENTPLOT") {
+        // EVENTPLOT expects multiple columns of event positions
+        const eventPositions: number[][] = [points.map(p => p.x)];
+        const additionalColumns = [yDataColumn, thirdDataColumn, zDataColumn, uDataColumn, vDataColumn];
+        for (let i = 0; i < additionalColumns.length; i += 1) {
+          const colValue = additionalColumns[i].value;
+          if (colValue && colValue !== xName) {
+            const positions = selectedColumnValues(colValue).filter((v): v is number => v !== null && Number.isFinite(v));
+            if (positions.length > 0) eventPositions.push(positions);
+          }
+        }
+        const viewport = plot.getViewportBounds();
+        const lineLength = Math.min(viewport.xMax - viewport.xMin, viewport.yMax - viewport.yMin) * 0.1;
+        buildEventPlot(eventPositions, "horizontal", lineLength, { color: palette[0], width: 1.5 });
+      } else if (piePlot) {
+        const viewport = plot.getViewportBounds();
+        buildPiePlot(
+          points,
+          categoryLabels,
+          plotType === "DONUT",
+          viewport.xMax - viewport.xMin,
+          viewport.yMax - viewport.yMin,
+          figureSizeInputs.width.valueAsNumber / figureSizeInputs.height.valueAsNumber,
+          { color: palette[0], width: 1.5 },
+        );
       } else {
         buildStatisticalPlot(
           points,
-          plotType as "HISTOGRAM" | "BOX" | "VIOLIN" | "HEXBIN",
+          plotType as "BAR" | "HISTOGRAM" | "BOX" | "VIOLIN" | "HEXBIN",
           20,
           0,
           undefined,
           readImportedColorMap(),
+          categoryLabels,
         );
       }
     } catch (error) {
@@ -1337,40 +2533,157 @@ function plotImportedData(): void {
       return;
     }
   }
+  const commonSeries = {
+    visible: true,
+    showPoints: false,
+    showLines: false,
+    lineWidth: 1.5,
+  };
+  const tableSeries: NonNullable<PlotExpression["tableSeries"]> = [];
+  if (groupedBarPlot) {
+    tableSeries.push(
+      {
+        ...commonSeries,
+        xLabel: categoryName || xLabel,
+        yLabel,
+        points,
+        color: palette[0],
+        statisticalType: plotType as "GROUPED_BAR" | "STACKED_BAR",
+        categoryLabels,
+      },
+      {
+        ...commonSeries,
+        xLabel: categoryName || xLabel,
+        yLabel: y2Label,
+        points: secondPoints,
+        color: palette[1],
+      },
+    );
+  } else if (fillBetweenPlot) {
+    tableSeries.push(
+      {
+        ...commonSeries,
+        xLabel,
+        yLabel,
+        points,
+        color: palette[0],
+        statisticalType: "FILL_BETWEEN",
+        fillSamples,
+      },
+      {
+        ...commonSeries,
+        xLabel,
+        yLabel: y2Label,
+        points: secondPoints,
+        color: palette[1],
+      },
+    );
+  } else {
+    tableSeries.push({
+      xLabel: ternaryPlot ? "B fraction" : polarPlot ? "Cartesian X" : xLabel,
+      yLabel: ternaryPlot ? "C fraction" : polarPlot ? "Cartesian Y" : yLabel,
+      points,
+      color: palette[0],
+      visible: true,
+      showPoints: !statisticalPlot && requestedMarkers && points.length <= MAX_DATA_MARKERS,
+      showLines: !statisticalPlot && plotType !== "STEM",
+      pointStyle: readImportedPointStyle(),
+      pointSize: importedPointSize.valueAsNumber,
+      ...(statisticalPlot
+        ? {
+          statisticalType: plotType as
+            | "BAR"
+            | "PIE"
+            | "DONUT"
+            | "HISTOGRAM"
+            | "BOX"
+            | "VIOLIN"
+            | "HEXBIN"
+            | "HEATMAP"
+            | "PCOLORMESH"
+            | "TRICONTOURF"
+            | "SPECTROGRAM"
+            | "CONTOURF"
+            | "QUIVER"
+            | "STREAM"
+            | "ERROR_BAND"
+            | "CONFIDENCE_ELLIPSE",
+          ...(categoryLabels.length ? { categoryLabels } : {}),
+          ...(scalarFieldPlot
+            ? { scalarField, zLabel: displayColumnName(zName) }
+            : {}),
+          ...(vectorPlot ? { vectorField } : {}),
+          ...(histogramPlot
+            ? {
+              histogram: {
+                cumulative: importedHistogramCumulative.checked,
+                density: importedHistogramDensity.checked,
+                ...(weightName ? { weights: histogramWeights } : {}),
+                ...(histogramComparison
+                  ? {
+                    comparisonValues: histogramComparisonValues,
+                    comparisonWeights: histogramComparisonWeights,
+                    comparisonLabel: y2Label,
+                  }
+                  : {}),
+              },
+            }
+            : {}),
+          ...(errorBandPlot ? { yErrors: errorMagnitudes } : {}),
+          ...(confidenceEllipsePlot
+            ? {
+              confidenceLevel: Number(importedConfidenceLevel.value) as
+                | 0.9
+                | 0.95
+                | 0.99,
+            }
+            : {}),
+          ...(spectrogramPlot
+            ? { scalarField, zLabel: "Magnitude (dB)" }
+            : {}),
+        }
+        : {
+          plotType: plotType === "STEP" || plotType === "STEM" ? plotType : "LINE",
+        ...(ternaryPlot
+          ? { coordinateType: "TERNARY" as const }
+          : polarPlot
+          ? { coordinateType: "POLAR" as const }
+          : {}),
+        }),
+      ...(plotType === "STEP" && (stepWhere === "POST" || stepWhere === "MID")
+        ? { stepWhere }
+        : {}),
+    });
+  }
   importedPlot = {
     id: "imported-data",
     latex: "",
     color: palette[0],
     visible: true,
     tableSeries: [
-      {
-        xLabel: ternaryPlot ? "B fraction" : polarPlot ? "Cartesian X" : xName,
-        yLabel: ternaryPlot ? "C fraction" : polarPlot ? "Cartesian Y" : yName,
-        points,
-        color: palette[0],
-        visible: true,
-        showPoints: !statisticalPlot && requestedMarkers && points.length <= MAX_DATA_MARKERS,
-        showLines: !statisticalPlot && plotType !== "STEM",
-        pointStyle: readImportedPointStyle(),
-        pointSize: importedPointSize.valueAsNumber,
-        ...(statisticalPlot
-          ? {
-            statisticalType: plotType,
-            ...(contourPlot ? { scalarField, zLabel: zName } : {}),
-            ...(vectorPlot ? { vectorField } : {}),
-          }
-          : {
-            plotType: plotType === "STEP" || plotType === "STEM" ? plotType : "LINE",
-            ...(ternaryPlot ? { coordinateType: "TERNARY" as const } : {}),
-          }),
-        ...(plotType === "STEP" && (stepWhere === "POST" || stepWhere === "MID")
-          ? { stepWhere }
-          : {}),
-      },
+      ...tableSeries,
       ...(ternaryPlot ? createTernaryGrid() : []),
     ],
   };
-  if (ternaryPlot && !wasTernary) {
+  if (polarPlot && !wasPolar) {
+    polarPreviousScales = {
+      x: figureScaleInputs.x.value,
+      y: figureScaleInputs.y.value,
+    };
+    figureScaleInputs.x.value = "linear";
+    figureScaleInputs.y.value = "linear";
+    updateFigureOptions();
+  } else if (!polarPlot && wasPolar) {
+    if (polarPreviousScales) {
+      figureScaleInputs.x.value = polarPreviousScales.x;
+      figureScaleInputs.y.value = polarPreviousScales.y;
+    }
+    polarPreviousScales = undefined;
+    updateFigureOptions();
+  }
+  const enteringTernary = ternaryPlot && !wasTernary;
+  const leavingTernary = !ternaryPlot && wasTernary;
+  if (enteringTernary) {
     ternaryPreviousScales = {
       x: figureScaleInputs.x.value,
       y: figureScaleInputs.y.value,
@@ -1378,15 +2691,13 @@ function plotImportedData(): void {
     figureScaleInputs.x.value = "linear";
     figureScaleInputs.y.value = "linear";
     updateFigureOptions();
-    plot.setViewportBounds({ xMin: -0.08, xMax: 1.08, yMin: -0.08, yMax: 0.94 });
-  } else if (!ternaryPlot && wasTernary) {
+  } else if (leavingTernary) {
     if (ternaryPreviousScales) {
       figureScaleInputs.x.value = ternaryPreviousScales.x;
       figureScaleInputs.y.value = ternaryPreviousScales.y;
     }
     ternaryPreviousScales = undefined;
     updateFigureOptions();
-    plot.resetView();
   }
   updateImportedMarkerStyle();
   if (!updatePlot()) {
@@ -1394,22 +2705,58 @@ function plotImportedData(): void {
     importedDataStatus.classList.add("status-error");
     return;
   }
+  if (enteringTernary) {
+    plot.setViewportBounds({ xMin: -0.08, xMax: 1.08, yMin: -0.08, yMax: 0.94 });
+  } else if (leavingTernary && !polarPlot) {
+    plot.resetView();
+  }
   importedDataStatus.classList.remove("status-error");
   let plotDescription = "";
   if (plotType === "HISTOGRAM") {
-    plotDescription = " The histogram bins Y values; X values are ignored.";
+    plotDescription = histogramComparison
+      ? " The histogram compares Y and Y2 using shared bins."
+      : " The histogram bins Y values; X values are ignored.";
+    if (weightName) plotDescription += ` Weighted by ${displayColumnName(weightName)}.`;
+    if (importedHistogramCumulative.checked) plotDescription += " Counts are cumulative.";
+    if (importedHistogramDensity.checked) plotDescription += " Heights are normalized as density.";
+  } else if (barPlot) {
+    plotDescription = plotType === "BAR"
+      ? " Bars use zero as their baseline."
+      : ` ${plotType === "STACKED_BAR" ? "Stacked" : "Grouped"} bars compare ${yLabel} and ${y2Label}.`;
+  } else if (piePlot) {
+    plotDescription = ` Slice size represents ${yLabel}; negative values are not allowed.`;
+  } else if (fillBetweenPlot) {
+    plotDescription = ` Shading marks the region between ${yLabel} and ${y2Label}.`;
   } else if (plotType === "HEXBIN") {
     plotDescription = " Hexbin color encodes X/Y point count.";
+  } else if (plotType === "HEATMAP") {
+    plotDescription =
+      ` Heatmap values are centered on the selected X/Y coordinates (${displayColumnName(zName)}).`;
+  } else if (plotType === "PCOLORMESH") {
+    plotDescription =
+      ` Each pcolormesh cell spans adjacent X/Y vertices and uses the mean corner ${displayColumnName(zName)} value.`;
+  } else if (plotType === "TRICONTOURF") {
+    plotDescription =
+      ` Z values are linearly interpolated over a bounded Delaunay triangulation (${displayColumnName(zName)}).`;
+  } else if (spectrogramPlot) {
+    plotDescription =
+      " A Hann-window short-time Fourier transform shows signal magnitude in dB; time samples must be evenly spaced.";
   } else if (plotType === "BOX" || plotType === "VIOLIN") {
     plotDescription = ` The ${plotType.toLowerCase()} summarizes Y values at the median X position.`;
   } else if (plotType === "POLAR") {
     plotDescription = " X is angle in radians and Y is a non-negative radius.";
   } else if (plotType === "TERNARY") {
     plotDescription = " X, Y, and C are normalized A, B, and C values in a ternary triangle.";
+  } else if (errorBandPlot) {
+    plotDescription = ` Shading spans Y ± ${y2Label} (non-negative half-width).`;
+  } else if (confidenceEllipsePlot) {
+    plotDescription =
+      ` Ellipse approximates ${Number(importedConfidenceLevel.value) * 100}% bivariate-normal coverage.`;
   } else if (plotType === "CONTOURF") {
-    plotDescription = ` Z values are interpolated over the structured X/Y grid (${zName}).`;
+    plotDescription = ` Z values are interpolated over the structured X/Y grid (${displayColumnName(zName)}).`;
   } else if (plotType === "QUIVER" || plotType === "STREAM") {
-    plotDescription = ` The vector field uses ${uName} and ${vName} on a structured X/Y grid.`;
+    plotDescription =
+      ` The vector field uses ${displayColumnName(uName)} and ${displayColumnName(vName)} on a structured X/Y grid.`;
   }
   importedDataStatus.textContent =
     `Plotted ${points.length} numeric pairs from ${importedTable.sourceName}.` +
@@ -1418,6 +2765,26 @@ function plotImportedData(): void {
     (requestedMarkers && points.length > MAX_DATA_MARKERS
       ? ` Point markers are hidden above ${MAX_DATA_MARKERS} samples.`
       : "");
+  const summary = summarizeSeries(points);
+  const supportsCorrelation = [
+    "LINE", "STEP", "STEM", "HEXBIN", "ERROR_BAND", "CONFIDENCE_ELLIPSE",
+  ].includes(plotType);
+  const correlation = !supportsCorrelation || summary.correlation === undefined
+    ? ""
+    : `; Pearson r=${summary.correlation.toFixed(3)}`;
+  const summaryLabel = histogramPlot ? "Y (unweighted)" : "Plotted Y";
+  importedDataSummary.textContent =
+    `${summaryLabel}: mean ${summary.mean.toPrecision(4)}, SD ${summary.standardDeviation.toPrecision(4)}, ` +
+    `range ${summary.minimum.toPrecision(4)} to ${summary.maximum.toPrecision(4)}, ` +
+    `n=${summary.count}${correlation}`;
+  if (histogramComparison && histogramComparisonValues.length > 0) {
+    const comparisonSummary = summarizeSeries(
+      histogramComparisonValues.map((y, index) => ({ x: index, y })),
+    );
+    importedDataSummary.textContent +=
+      `; Y2 (unweighted) mean ${comparisonSummary.mean.toPrecision(4)}, ` +
+      `SD ${comparisonSummary.standardDeviation.toPrecision(4)}, n=${comparisonSummary.count}`;
+  }
   mobileView = "graph";
   updateMobileView();
 }
@@ -1463,22 +2830,29 @@ function updateImportedMarkerStyle(): void {
   const is3d = dimensionToggle.getAttribute("aria-pressed") === "true";
   const unavailable = is3d || !dslPanel.hidden;
   const series = importedPlot?.tableSeries?.[0];
-  const fieldColorbar = series?.statisticalType === "CONTOURF";
+  const fieldColorbar = [
+    "CONTOURF", "HEATMAP", "PCOLORMESH", "TRICONTOURF", "SPECTROGRAM",
+  ].includes(series?.statisticalType ?? "");
   importedColorMap.disabled = unavailable || (colorBy === "NONE" && !fieldColorbar);
   importedShowColorbar.disabled = unavailable || (colorBy === "NONE" && !fieldColorbar);
   if (!series) return;
   const showPoints = importedShowPoints.checked;
   const pointStyle = readImportedPointStyle();
   const statisticalPlot = series.statisticalType !== undefined;
+  const polarPlot = series.coordinateType === "POLAR";
   const hexbinPlot = series.statisticalType === "HEXBIN";
   series.showPoints =
-    !statisticalPlot && showPoints && series.points.length <= MAX_DATA_MARKERS;
+    (!statisticalPlot || series.statisticalType === "CONFIDENCE_ELLIPSE") &&
+    showPoints &&
+    series.points.length <= MAX_DATA_MARKERS;
   series.pointStyle = pointStyle;
   series.pointSize = pointSize;
-  series.colorBy = statisticalPlot || colorBy === "NONE" ? undefined : colorBy;
+  series.colorBy =
+    statisticalPlot || polarPlot || colorBy === "NONE" ? undefined : colorBy;
   series.colorMap = colorMap;
   series.showColorbar =
     importedShowColorbar.checked &&
+    !polarPlot &&
     (hexbinPlot || fieldColorbar ||
       (!statisticalPlot && colorBy !== "NONE" && series.showPoints));
   syncFigureControls();
@@ -1523,8 +2897,21 @@ dataFileInput.addEventListener("change", async () => {
 importedPlotType.addEventListener("change", () => {
   importedStepControl.hidden = importedPlotType.value !== "STEP";
   thirdColumnControl.hidden = importedPlotType.value !== "TERNARY";
-  const fieldType = ["CONTOURF", "QUIVER", "STREAM"].includes(importedPlotType.value);
-  for (const control of fieldColumnControls) control.hidden = !fieldType;
+  importedHistogramWeightControl.hidden = importedPlotType.value !== "HISTOGRAM";
+  for (const control of importedHistogramControls) {
+    control.hidden = importedPlotType.value !== "HISTOGRAM";
+  }
+  importedConfidenceControl.hidden = importedPlotType.value !== "CONFIDENCE_ELLIPSE";
+  const scalarFieldType = [
+    "CONTOURF", "HEATMAP", "PCOLORMESH", "TRICONTOURF",
+  ].includes(importedPlotType.value);
+  const vectorFieldType = ["QUIVER", "STREAM"].includes(importedPlotType.value);
+  for (const control of fieldColumnControls) {
+    control.hidden = !scalarFieldType && !vectorFieldType;
+  }
+  zFieldColumnControl.hidden = !scalarFieldType;
+  uFieldColumnControl.hidden = !vectorFieldType;
+  vFieldColumnControl.hidden = !vectorFieldType;
   syncFigureControls();
 });
 importedShowPoints.addEventListener("change", updateImportedMarkerStyle);
@@ -1533,12 +2920,23 @@ importedPointSize.addEventListener("input", updateImportedMarkerStyle);
 importedColorBy.addEventListener("change", updateImportedMarkerStyle);
 importedColorMap.addEventListener("change", updateImportedMarkerStyle);
 importedShowColorbar.addEventListener("change", updateImportedMarkerStyle);
+for (const control of [
+  importedHistogramWeightColumn,
+  importedHistogramCumulative,
+  importedHistogramDensity,
+  importedConfidenceLevel,
+]) {
+  control.addEventListener("change", () => {
+    if (importedTable) plotImportedData();
+  });
+}
 plotImportedDataButton.addEventListener("click", plotImportedData);
 removeImportedDataButton.addEventListener("click", () => {
   importedTable = undefined;
   importedPlot = undefined;
   importedDataPanel.hidden = true;
   importedDataStatus.textContent = "";
+  importedDataSummary.textContent = "";
   importedDataPreview.replaceChildren();
   updatePlot();
 });
@@ -1594,6 +2992,36 @@ function closeColorMenu(restoreFocus = false): void {
   if (restoreFocus) trigger.focus();
 }
 
+function refreshExpressionRowLabels(): void {
+  rows.forEach((row, position) => {
+    const number = position + 1;
+    row.orderHandle.textContent = String(number);
+    row.orderHandle.setAttribute(
+      "aria-label",
+      `Move expression ${number}. Use Up or Down arrow to reorder.`,
+    );
+    row.field.setAttribute("aria-label", `Expression ${number}`);
+    row.root
+      .querySelector<HTMLButtonElement>(".remove-expression")
+      ?.setAttribute("aria-label", `Remove expression ${number}`);
+    row.colorTrigger.setAttribute(
+      "aria-label",
+      `Expression ${number} color and visibility, ${row.visible ? "visible" : "hidden"}`,
+    );
+  });
+}
+
+function moveExpressionTo(row: ExpressionRow, targetIndex: number): void {
+  const sourceIndex = rows.indexOf(row);
+  if (sourceIndex < 0 || targetIndex === sourceIndex) return;
+  rows.splice(sourceIndex, 1);
+  const destination = Math.min(Math.max(0, targetIndex), rows.length);
+  rows.splice(destination, 0, row);
+  expressionList.insertBefore(row.root, rows[destination + 1]?.root ?? null);
+  refreshExpressionRowLabels();
+  updatePlot();
+}
+
 document.addEventListener("pointerdown", (event) => {
   if (!activeColorMenu) return;
   const target = event.target;
@@ -1620,7 +3048,7 @@ function addExpression(latex = "", shouldUpdatePlot = true): void {
   root.className = "expression-row";
   root.innerHTML = `
     <td class="expression-index-cell">
-      <span class="expression-index"></span>
+      <button class="expression-order-handle" type="button" draggable="true"></button>
     </td>
     <td class="expression-color-cell">
       <button class="expression-color-trigger" type="button" aria-haspopup="dialog" aria-expanded="false">
@@ -1695,6 +3123,7 @@ function addExpression(latex = "", shouldUpdatePlot = true): void {
     </td>
   `;
   const field = root.querySelector("math-field") as MathField | null;
+  const expressionCell = root.querySelector<HTMLElement>(".expression-cell");
   const panel = root.querySelector<HTMLSelectElement>(".expression-panel-select");
   const remove = root.querySelector<HTMLButtonElement>(".remove-expression");
   const colorTrigger = root.querySelector<HTMLButtonElement>(".expression-color-trigger");
@@ -1714,9 +3143,10 @@ function addExpression(latex = "", shouldUpdatePlot = true): void {
   const sliders = root.querySelector<HTMLElement>(".expression-sliders");
   const error = root.querySelector<HTMLElement>(".expression-error");
   const errorMark = root.querySelector<HTMLElement>(".expression-error-mark");
-  const index = root.querySelector<HTMLElement>(".expression-index");
+  const orderHandle = root.querySelector<HTMLButtonElement>(".expression-order-handle");
   if (
     !field ||
+    !expressionCell ||
     !panel ||
     !remove ||
     !colorTrigger ||
@@ -1736,7 +3166,7 @@ function addExpression(latex = "", shouldUpdatePlot = true): void {
     !sliders ||
     !error ||
     !errorMark ||
-    !index
+    !orderHandle
   ) {
     throw new Error("Expression row could not be created.");
   }
@@ -1756,6 +3186,11 @@ function addExpression(latex = "", shouldUpdatePlot = true): void {
   field.setAttribute("aria-label", `Expression ${rows.length + 1}`);
   remove.setAttribute("aria-label", `Remove expression ${rows.length + 1}`);
   colorTrigger.setAttribute("aria-label", `Expression ${rows.length + 1} color and visibility`);
+  orderHandle.textContent = String(rows.length + 1);
+  orderHandle.setAttribute(
+    "aria-label",
+    `Move expression ${rows.length + 1}. Use Up or Down arrow to reorder.`,
+  );
   const row = {
     id,
     color,
@@ -1775,6 +3210,7 @@ function addExpression(latex = "", shouldUpdatePlot = true): void {
     sliderControls: new Map<string, SliderControl>(),
     error,
     errorMark,
+    orderHandle,
     colorTrigger,
     colorMenu,
     colorPicker,
@@ -1782,7 +3218,6 @@ function addExpression(latex = "", shouldUpdatePlot = true): void {
     visibilityAction,
   };
   rows.push(row);
-  index.textContent = String(rows.length);
   expressionList.append(root);
   colorPicker.value = color;
   root.style.setProperty("--curve-color", color);
@@ -1858,6 +3293,60 @@ function addExpression(latex = "", shouldUpdatePlot = true): void {
     }
     updatePlot();
   });
+  const appendTrailingExpression = () => {
+    if (rows[rows.length - 1] === row && !field.value.trim()) {
+      addExpression("", false);
+    }
+  };
+  field.addEventListener("focus", appendTrailingExpression);
+  field.addEventListener("pointerdown", appendTrailingExpression);
+  expressionCell.addEventListener("pointerdown", (event) => {
+    if (
+      event.target instanceof Element &&
+      event.target.closest("button, input, select, textarea")
+    ) {
+      return;
+    }
+    appendTrailingExpression();
+  });
+  orderHandle.addEventListener("keydown", (event) => {
+    if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+    event.preventDefault();
+    const position = rows.indexOf(row);
+    const nextPosition = position + (event.key === "ArrowUp" ? -1 : 1);
+    if (nextPosition < 0 || nextPosition >= rows.length) return;
+    moveExpressionTo(row, nextPosition);
+    row.orderHandle.focus();
+  });
+  orderHandle.addEventListener("dragstart", (event) => {
+    if (!event.dataTransfer) return;
+    event.dataTransfer.effectAllowed = "move";
+    event.dataTransfer.setData("text/plain", row.id);
+    root.classList.add("is-dragging");
+  });
+  orderHandle.addEventListener("dragend", () => {
+    for (const expression of rows) expression.root.classList.remove("is-dragging", "drop-target");
+  });
+  root.addEventListener("dragover", (event) => {
+    if (!event.dataTransfer?.types.includes("text/plain")) return;
+    event.preventDefault();
+    root.classList.add("drop-target");
+  });
+  root.addEventListener("dragleave", (event) => {
+    if (event.relatedTarget instanceof Node && root.contains(event.relatedTarget)) return;
+    root.classList.remove("drop-target");
+  });
+  root.addEventListener("drop", (event) => {
+    event.preventDefault();
+    root.classList.remove("drop-target");
+    const sourceId = event.dataTransfer?.getData("text/plain");
+    const moving = rows.find((candidate) => candidate.id === sourceId);
+    if (!moving || moving === row) return;
+    const after = event.clientY > root.getBoundingClientRect().top + root.getBoundingClientRect().height / 2;
+    let position = rows.indexOf(row) + (after ? 1 : 0);
+    if (rows.indexOf(moving) < position) position -= 1;
+    moveExpressionTo(moving, position);
+  });
   panel.addEventListener("change", updatePlot);
   for (const [button, variable] of [
     [insertX, "x"],
@@ -1871,20 +3360,7 @@ function addExpression(latex = "", shouldUpdatePlot = true): void {
   remove.addEventListener("click", () => {
     rows.splice(rows.indexOf(row), 1);
     root.remove();
-    rows.forEach((remaining, position) => {
-      const rowIndex = remaining.root.querySelector<HTMLElement>(".expression-index");
-      if (rowIndex) rowIndex.textContent = String(position + 1);
-      remaining.field.setAttribute("aria-label", `Expression ${position + 1}`);
-      remaining.root
-        .querySelector<HTMLButtonElement>(".remove-expression")
-        ?.setAttribute("aria-label", `Remove expression ${position + 1}`);
-      remaining.root
-        .querySelector<HTMLButtonElement>(".expression-color-trigger")
-        ?.setAttribute(
-          "aria-label",
-          `Expression ${position + 1} color and visibility, ${remaining.visible ? "visible" : "hidden"}`,
-        );
-    });
+    refreshExpressionRowLabels();
     if (!rows.length || rows[rows.length - 1].field.value.trim()) {
       addExpression("", false);
     }
@@ -1917,37 +3393,266 @@ function addExpression(latex = "", shouldUpdatePlot = true): void {
   if (shouldUpdatePlot) updatePlot();
 }
 
-function showDslEditor(
+function expressionModeSource(): import("./mode-conversion").ExpressionModeSource[] {
+  const source = rows
+    .filter((row) => row.field.value.trim().length > 0)
+    .map((row) => ({
+      id: row.id,
+      latex: row.field.value,
+      color: row.color,
+      visible: row.visible,
+      lineWidth: row.lineWidth,
+      lineStyle: row.lineStyle,
+      panelIndex: Number(row.panel.value) - 1,
+      annotationText: row.annotationText,
+      annotationArrow: row.annotationArrow,
+      annotationOffset: { ...row.annotationOffset },
+      sliders: [...row.sliderControls].map(([name, control]) => ({
+        name,
+        value: control.input.valueAsNumber,
+        min: control.min,
+        max: control.max,
+        step: control.step,
+      })),
+    }));
+  const knownSliders = new Set(source.flatMap((expression) =>
+    expression.sliders.map(({ name }) => name)
+  ));
+  if (source[0]) {
+    for (const [name, value] of expressionSliderValues) {
+      if (knownSliders.has(name)) continue;
+      const bounds = convertedSliderBounds.get(name);
+      source[0].sliders.push({
+        name,
+        value,
+        min: bounds?.min ?? -10,
+        max: bounds?.max ?? 10,
+        step: String(bounds?.step ?? 0.1),
+      });
+    }
+  }
+  return source;
+}
+
+function expressionModeSignature(): string {
+  const source = expressionModeSource();
+  const expressions = source.map(({ sliders: _sliders, ...expression }) => expression);
+  const sliderBounds = source.flatMap(({ id, sliders }) =>
+    sliders.map(({ name, min, max, step }) => ({ id, name, min, max, step }))
+  );
+  return JSON.stringify([
+    expressions,
+    sliderBounds,
+    [...expressionSliderValues].sort(([left], [right]) => left.localeCompare(right)),
+  ]);
+}
+
+function applyConvertedDslExpression(
+  expression: import("./mode-conversion").ConvertedDslExpression,
+  row: ExpressionRow,
+): void {
+  row.color = expression.color ?? row.color;
+  row.visible = expression.visible;
+  row.lineWidth = expression.lineWidth;
+  row.lineStyle = expression.lineStyle;
+  row.annotationText = expression.label ?? "";
+  row.panel.value = "1";
+  row.root.style.setProperty("--curve-color", row.color);
+  row.colorPicker.value = row.color;
+  row.colorHex.value = row.color;
+  row.colorTrigger.dataset.hidden = String(!row.visible);
+  row.visibilityAction.textContent = row.visible ? "Hide graph" : "Show graph";
+  row.colorTrigger.setAttribute(
+    "aria-label",
+    `Expression ${rows.indexOf(row) + 1} color and visibility, ${row.visible ? "visible" : "hidden"}`,
+  );
+  requiredElement<HTMLInputElement>(row.root, ".expression-line-style").value = row.lineStyle;
+  const widthInput = requiredElement<HTMLInputElement>(row.root, ".expression-line-width");
+  widthInput.value = String(row.lineWidth);
+  const widthOutput = requiredElement<HTMLOutputElement>(
+    row.root,
+    ".expression-line-width-output",
+  );
+  widthOutput.value = `${row.lineWidth} px`;
+  widthOutput.textContent = widthOutput.value;
+  requiredElement<HTMLInputElement>(row.root, ".expression-annotation-text").value =
+    row.annotationText;
+}
+
+function dslRecord(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+async function showDslEditor(
   show: boolean,
   dslOptions?: { sliderValues?: Record<string, number>; applyBounds?: boolean },
-): void {
-  dslPanel.hidden = !show;
-  expressionTable.hidden = show;
-  importDataButton.disabled = show;
-  importedDataPanel.hidden = show || !importedTable;
-  syncFigureControls();
-  dslToggle.setAttribute("aria-checked", String(show));
-  dslToggleState.textContent = show ? "On" : "Off";
+  forceMode = false,
+): Promise<void> {
+  if (show === !dslPanel.hidden && !forceMode) return;
+
   if (show) {
-    dslDiagnostics.textContent = "";
+    if (!forceMode) {
+      if (retainedDslSource !== undefined) {
+        if (expressionModeSignature() === expressionModeBaseline) {
+          dslSource.value = retainedDslSource;
+          dslConversionLimitations = [];
+        } else {
+          const conversion = convertExpressionsToDsl(expressionModeSource());
+          dslSource.value = appendPreservedDslDraft(
+            conversion.source,
+            retainedDslSource,
+          );
+          dslConversionLimitations = [...conversion.limitations];
+        }
+      } else if (!dslSource.value.trim()) {
+        const conversion = convertExpressionsToDsl(expressionModeSource());
+        dslSource.value = conversion.source;
+        dslConversionLimitations = [...conversion.limitations];
+      } else {
+        dslConversionLimitations = [];
+      }
+      if (importedTable) {
+        dslConversionLimitations.push(
+          "Imported data remains available in Expressions mode and is not translated into DSL.",
+        );
+      }
+    }
+
+    const editor = await ensureDslCodeEditor();
+    editor.setValue(dslSource.value);
+    editor.setDiagnostics([]);
+    dslDiagnostics.replaceChildren();
+    dslPanel.hidden = false;
+    expressionTable.hidden = true;
+    importDataButton.disabled = true;
+    importedDataPanel.hidden = true;
+    syncFigureControls();
+    dslToggle.setAttribute("aria-checked", "true");
+    dslToggleState.textContent = "On";
     renderDslContent(undefined);
     renderDslSliders(undefined);
     plot.setDsl(dslSource.value, dslOptions);
     status.textContent = "Compiling…";
     status.classList.remove("status-error");
   } else {
-    dslDiagnostics.textContent = "";
+    let limitations: string[] = [];
+    if (!forceMode) {
+      const source = dslSource.value;
+      const result = await plot.compileDsl(source);
+      if (!result.ok) {
+        dslConversionLimitations = [];
+        renderDslFeedback(result.diagnostics);
+        return;
+      }
+
+      const conversion = convertDslDocumentToExpressions(result.output, palette);
+      limitations = [...conversion.limitations];
+      if (conversion.expressions.length > 0) {
+        if (!(await ensureMathLive())) {
+          throw new Error("MathLive could not load, so the DSL graph was not converted.");
+        }
+        resetExpressionRows();
+        for (const expression of conversion.expressions) {
+          addExpression(expression.latex, false);
+          applyConvertedDslExpression(expression, rows[rows.length - 1]);
+        }
+        addExpression("", false);
+
+        convertedSliderBounds.clear();
+        const sliderValues: Record<string, number> = {};
+        for (const slider of conversion.sliders) {
+          convertedSliderBounds.set(slider.name, {
+            min: slider.min,
+            max: slider.max,
+            ...(slider.step !== undefined ? { step: slider.step } : {}),
+          });
+          sliderValues[slider.name] =
+            dslSliderControls.get(slider.name)?.input.valueAsNumber ?? slider.value;
+        }
+        expressionSliderValues.clear();
+        for (const [name, value] of Object.entries(sliderValues)) {
+          expressionSliderValues.set(name, value);
+        }
+        plot.setExpressionSliderValues(sliderValues);
+      } else {
+        limitations.push(
+          "No MathLive-compatible curves were found; existing Expressions rows were preserved.",
+        );
+      }
+      if (importedTable) {
+        limitations.push("Imported data was preserved and restored in Expressions mode.");
+      }
+
+      retainedDslSource = source;
+      dslConversionLimitations = limitations;
+      expressionModeBaseline = expressionModeSignature();
+      const bounds = dslRecord(result.output.bounds);
+      const xMin = bounds?.left;
+      const xMax = bounds?.right;
+      const yMin = bounds?.bottom;
+      const yMax = bounds?.top;
+      if (
+        typeof xMin === "number" &&
+        Number.isFinite(xMin) &&
+        typeof xMax === "number" &&
+        Number.isFinite(xMax) &&
+        typeof yMin === "number" &&
+        Number.isFinite(yMin) &&
+        typeof yMax === "number" &&
+        Number.isFinite(yMax)
+      ) {
+        figureScaleInputs.x.value = "linear";
+        figureScaleInputs.y.value = "linear";
+        plot.setViewportBounds({
+          xMin,
+          xMax,
+          yMin,
+          yMax,
+        });
+      }
+      const settings = dslRecord(result.output.settings);
+      if (typeof settings?.theme === "string") {
+        const theme = settings.theme.toLowerCase();
+        if (theme === "paper" || theme === "night" || theme === "monochrome") {
+          figureThemeInput.value = theme;
+          plot.setFigureTheme(theme);
+        }
+      }
+    } else {
+      dslConversionLimitations = [];
+    }
+
+    dslPanel.hidden = true;
+    expressionTable.hidden = false;
+    importDataButton.disabled = false;
+    importedDataPanel.hidden = !importedTable;
+    dslToggle.setAttribute("aria-checked", "false");
+    dslToggleState.textContent = "Off";
     updateFigureOptions();
     syncFigureControls();
     updatePlot();
+    dslDiagnostics.replaceChildren();
+    if (!forceMode && limitations.length) {
+      status.textContent = limitations.join(" ");
+      status.classList.remove("status-error");
+    }
   }
   updateAnimationControls();
 }
 
-dslToggle.addEventListener("click", () => showDslEditor(dslPanel.hasAttribute("hidden")));
+dslToggle.addEventListener("click", () => {
+  void showDslEditor(dslPanel.hasAttribute("hidden")).catch(reportDslEditorLoadError);
+});
 dslCompileButton.addEventListener("click", () => {
-  dslDiagnostics.textContent = "";
-  plot.setDsl(dslSource.value);
+  void ensureDslCodeEditor()
+    .then((editor) => {
+      editor.setDiagnostics([]);
+      dslDiagnostics.replaceChildren();
+      plot.setDsl(dslSource.value);
+    })
+    .catch(reportDslEditorLoadError);
   status.textContent = "Compiling…";
   status.classList.remove("status-error");
 });
@@ -1984,6 +3689,16 @@ function currentGraphSpec(): GraphSpec {
         sliderValues: Object.fromEntries(
           [...row.sliderControls].map(([name, control]) => [name, control.input.valueAsNumber]),
         ),
+        ...(row.sliderControls.size > 0
+          ? {
+            sliderBounds: Object.fromEntries(
+              [...row.sliderControls].map(([name, control]) => [
+                name,
+                { min: control.min, max: control.max, step: Number(control.step) },
+              ]),
+            ),
+          }
+          : {}),
       }))
     : [];
   const seriesColorBy = importedPlot?.tableSeries?.[0]?.colorBy;
@@ -2000,6 +3715,22 @@ function currentGraphSpec(): GraphSpec {
       table: importedTable,
       xColumn: graphSpecColumnValue(xDataColumn),
       yColumn: graphSpecColumnValue(yDataColumn),
+      ...(y2DataColumn.value
+        ? { y2Column: graphSpecColumnValue(y2DataColumn) }
+        : {}),
+      ...(importedPlotType.value === "HISTOGRAM" && importedHistogramWeightColumn.value
+        ? { histogramWeightColumn: graphSpecColumnValue(importedHistogramWeightColumn) }
+        : {}),
+      ...(importedPlotType.value === "HISTOGRAM"
+        ? {
+          histogramCumulative: importedHistogramCumulative.checked,
+          histogramDensity: importedHistogramDensity.checked,
+        }
+        : {}),
+      ...(importedPlotType.value === "CONFIDENCE_ELLIPSE"
+        ? { confidenceLevel: Number(importedConfidenceLevel.value) as 0.9 | 0.95 | 0.99 }
+        : {}),
+      categoryColumn: categoryDataColumn.value,
       thirdColumn: graphSpecColumnValue(thirdDataColumn),
       zColumn: graphSpecColumnValue(zDataColumn),
       uColumn: graphSpecColumnValue(uDataColumn),
@@ -2018,7 +3749,7 @@ function currentGraphSpec(): GraphSpec {
     version: 1,
     mode,
     expressions,
-    ...(mode === "dsl"
+    ...(mode === "dsl" || dslSource.value.trim()
       ? {
         dsl: {
           source: dslSource.value,
@@ -2048,6 +3779,43 @@ function currentGraphSpec(): GraphSpec {
         showFrame: figureFrameInput.checked,
         tickDirection: readFigureTickDirection(),
         showLegend: figureLegendInput.checked,
+      },
+      xAxis: {
+        tickPositions: figureXTickPositionsInput.value.trim()
+          ? figureXTickPositionsInput.value.split(",").map((s) => parseFloat(s.trim())).filter((n) => Number.isFinite(n))
+          : undefined,
+        tickFormatter: figureXTickFormatInput.value === "auto"
+          ? undefined
+          : (figureXTickFormatInput.value as "auto" | "scientific" | "fixed"),
+        tickPrecision: parseInt(figureXTickPrecisionInput.value, 10) || undefined,
+        minorTicks: figureXMinorTicksInput.checked || undefined,
+        minorTickCount: parseInt(figureMinorTickCountInput.value, 10) || undefined,
+      },
+      yAxis: {
+        tickPositions: figureYTickPositionsInput.value.trim()
+          ? figureYTickPositionsInput.value.split(",").map((s) => parseFloat(s.trim())).filter((n) => Number.isFinite(n))
+          : undefined,
+        tickFormatter: figureYTickFormatInput.value === "auto"
+          ? undefined
+          : (figureYTickFormatInput.value as "auto" | "scientific" | "fixed"),
+        tickPrecision: parseInt(figureYTickPrecisionInput.value, 10) || undefined,
+        minorTicks: figureYMinorTicksInput.checked || undefined,
+        minorTickCount: parseInt(figureMinorTickCountInput.value, 10) || undefined,
+      },
+      spines: [
+        ...(figureSpineBottomInput.checked ? [{ side: "bottom" as const, visible: true }] : []),
+        ...(figureSpineTopInput.checked ? [{ side: "top" as const, visible: true }] : []),
+        ...(figureSpineLeftInput.checked ? [{ side: "left" as const, visible: true }] : []),
+        ...(figureSpineRightInput.checked ? [{ side: "right" as const, visible: true }] : []),
+      ],
+      colorbar: {
+        normalization: figureColorbarNormalizationInput.value === "linear"
+          ? undefined
+          : (figureColorbarNormalizationInput.value as "linear" | "log" | "symlog" | "power"),
+        gamma: parseFloat(figureColorbarGammaInput.value) !== 1 ? parseFloat(figureColorbarGammaInput.value) : undefined,
+        extend: figureColorbarExtendInput.value === "neither"
+          ? undefined
+          : (figureColorbarExtendInput.value as "neither" | "both" | "min" | "max"),
       },
       viewport: plot.getViewportBounds(),
       is3d: dimension.is3d,
@@ -2117,6 +3885,8 @@ function applyImportedDataSpec(data: NonNullable<GraphSpec["importedData"]>): vo
   renderImportedData(data.table);
   selectGraphSpecColumn(xDataColumn, data.xColumn);
   selectGraphSpecColumn(yDataColumn, data.yColumn);
+  selectGraphSpecColumn(y2DataColumn, data.y2Column ?? "");
+  categoryDataColumn.value = data.categoryColumn ?? "";
   selectGraphSpecColumn(thirdDataColumn, data.thirdColumn);
   selectGraphSpecColumn(zDataColumn, data.zColumn);
   selectGraphSpecColumn(uDataColumn, data.uColumn);
@@ -2129,6 +3899,10 @@ function applyImportedDataSpec(data: NonNullable<GraphSpec["importedData"]>): vo
   importedColorBy.value = data.colorBy;
   importedColorMap.value = data.colorMap;
   importedShowColorbar.checked = data.showColorbar;
+  selectGraphSpecColumn(importedHistogramWeightColumn, data.histogramWeightColumn ?? "");
+  importedHistogramCumulative.checked = data.histogramCumulative ?? false;
+  importedHistogramDensity.checked = data.histogramDensity ?? false;
+  importedConfidenceLevel.value = String(data.confidenceLevel ?? 0.95);
   importedPlotType.dispatchEvent(new Event("change"));
   plotImportedData();
   if (!importedPlot || importedDataStatus.classList.contains("status-error")) {
@@ -2138,12 +3912,29 @@ function applyImportedDataSpec(data: NonNullable<GraphSpec["importedData"]>): vo
 
 async function applyGraphSpec(spec: GraphSpec): Promise<void> {
   const sliderValues: Record<string, number> = {};
+  const sliderBounds = new Map<string, SliderBounds>();
   for (const expression of spec.expressions) {
     for (const [name, value] of Object.entries(expression.sliderValues)) {
       if (sliderValues[name] !== undefined && sliderValues[name] !== value) {
         throw new Error(`The graph has conflicting saved values for slider "${name}".`);
       }
       sliderValues[name] = value;
+    }
+    for (const [name, bounds] of Object.entries(expression.sliderBounds ?? {})) {
+      const existing = sliderBounds.get(name);
+      if (
+        existing &&
+        (existing.min !== bounds.min || existing.max !== bounds.max || existing.step !== bounds.step)
+      ) {
+        throw new Error(`The graph has conflicting saved bounds for slider "${name}".`);
+      }
+      sliderBounds.set(name, bounds);
+    }
+  }
+  for (const [name, bounds] of sliderBounds) {
+    const value = sliderValues[name];
+    if (value !== undefined && (value < bounds.min || value > bounds.max)) {
+      throw new Error(`The saved value for slider "${name}" is outside its bounds.`);
     }
   }
   if (spec.mode === "expressions" && !(await ensureMathLive())) {
@@ -2153,6 +3944,14 @@ async function applyGraphSpec(spec: GraphSpec): Promise<void> {
   importedPlot = undefined;
   importedDataPanel.hidden = true;
   resetExpressionRows();
+  retainedDslSource = undefined;
+  expressionModeBaseline = undefined;
+  dslConversionLimitations = [];
+  convertedSliderBounds.clear();
+  for (const [name, bounds] of sliderBounds) {
+    convertedSliderBounds.set(name, bounds);
+  }
+  expressionSliderValues.clear();
   dslSource.value = spec.dsl?.source ?? "";
 
   figureLayoutInput.value = `${spec.figure.layout.rows}x${spec.figure.layout.columns}`;
@@ -2166,6 +3965,30 @@ async function applyGraphSpec(spec: GraphSpec): Promise<void> {
   figureFrameInput.checked = spec.figure.appearance.showFrame;
   figureTickInput.value = spec.figure.appearance.tickDirection;
   figureLegendInput.checked = spec.figure.appearance.showLegend;
+  if (spec.figure.xAxis) {
+    figureXTickPositionsInput.value = (spec.figure.xAxis.tickPositions ?? []).join(", ");
+    figureXTickFormatInput.value = spec.figure.xAxis.tickFormatter ?? "auto";
+    figureXTickPrecisionInput.value = String(spec.figure.xAxis.tickPrecision ?? "");
+    figureXMinorTicksInput.checked = !!spec.figure.xAxis.minorTicks;
+    figureMinorTickCountInput.value = String(spec.figure.xAxis.minorTickCount ?? 4);
+  }
+  if (spec.figure.yAxis) {
+    figureYTickPositionsInput.value = (spec.figure.yAxis.tickPositions ?? []).join(", ");
+    figureYTickFormatInput.value = spec.figure.yAxis.tickFormatter ?? "auto";
+    figureYTickPrecisionInput.value = String(spec.figure.yAxis.tickPrecision ?? "");
+    figureYMinorTicksInput.checked = !!spec.figure.yAxis.minorTicks;
+  }
+  if (spec.figure.spines) {
+    figureSpineBottomInput.checked = spec.figure.spines.some((s) => s.side === "bottom" && s.visible);
+    figureSpineTopInput.checked = spec.figure.spines.some((s) => s.side === "top" && s.visible);
+    figureSpineLeftInput.checked = spec.figure.spines.some((s) => s.side === "left" && s.visible);
+    figureSpineRightInput.checked = spec.figure.spines.some((s) => s.side === "right" && s.visible);
+  }
+  if (spec.figure.colorbar) {
+    figureColorbarNormalizationInput.value = spec.figure.colorbar.normalization ?? "linear";
+    figureColorbarGammaInput.value = String(spec.figure.colorbar.gamma ?? 1);
+    figureColorbarExtendInput.value = spec.figure.colorbar.extend ?? "neither";
+  }
   planeSelect.value = spec.figure.plane;
   selectedPlane = spec.figure.plane;
   axisScaleInputs.x.checked = spec.figure.axes3d.xLogScale;
@@ -2179,15 +4002,18 @@ async function applyGraphSpec(spec: GraphSpec): Promise<void> {
   setDimensionMode(spec.figure.is3d);
 
   if (spec.mode === "dsl") {
-    showDslEditor(true, {
+    await showDslEditor(true, {
       sliderValues: spec.dsl?.sliderValues,
       applyBounds: false,
-    });
+    }, true);
   } else {
-    showDslEditor(false);
+    await showDslEditor(false, undefined, true);
     for (const expression of spec.expressions) {
       addExpression(expression.latex, false);
       applyExpressionSpec(expression, rows[rows.length - 1]);
+    }
+    for (const [name, value] of Object.entries(sliderValues)) {
+      expressionSliderValues.set(name, value);
     }
     addExpression("", false);
     plot.setExpressionSliderValues(sliderValues);
@@ -2196,6 +4022,10 @@ async function applyGraphSpec(spec: GraphSpec): Promise<void> {
   }
   plot.setViewportBounds(spec.figure.viewport);
   plot.setCameraState(spec.figure.camera);
+  if (spec.mode === "expressions" && spec.dsl?.source) {
+    retainedDslSource = spec.dsl.source;
+    expressionModeBaseline = expressionModeSignature();
+  }
   status.textContent = "Graph specification loaded.";
   status.classList.remove("status-error");
 }
@@ -2260,6 +4090,7 @@ async function exportGraph(format: "svg" | "pdf"): Promise<void> {
 }
 
 function openAnimationDialog(): void {
+  stopSliderPlayback();
   updateAnimationControls();
   animationStatus.textContent = "";
   if (animationChoices.length === 0 || animationOpenButton.disabled) return;
@@ -2267,6 +4098,7 @@ function openAnimationDialog(): void {
 }
 
 async function exportSliderGif(): Promise<void> {
+  stopSliderPlayback();
   const choice = animationChoices[Number(animationSliderInput.value)];
   if (!choice) {
     animationStatus.textContent = "Choose an available slider.";
@@ -2356,6 +4188,9 @@ animationCloseButton.addEventListener("click", () => animationDialog.close());
 animationDialog.addEventListener("cancel", (event) => {
   if (isGifExporting) event.preventDefault();
 });
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) stopSliderPlayback();
+});
 figureSizeInputs.width.addEventListener("change", () => { updateFigureSize(); });
 figureSizeInputs.height.addEventListener("change", () => { updateFigureSize(); });
 dimensionToggle.addEventListener("click", () => {
@@ -2376,10 +4211,14 @@ function setDimensionMode(is3d: boolean): void {
     button.title = is3d ? "SVG and PDF export are currently available only in 2D mode." : "";
   }
   updateAnimationControls();
-  if (importedPlot?.tableSeries?.some((series) => series.statisticalType)) {
+  if (
+    importedPlot?.tableSeries?.some((series) =>
+      series.statisticalType || series.coordinateType === "POLAR"
+    )
+  ) {
     importedDataStatus.textContent = is3d
-      ? "Statistical and field plots are available only in 2D mode."
-      : "Imported statistical or field plot restored in 2D mode.";
+      ? "Statistical, field, and polar plots are available only in 2D mode."
+      : "Imported statistical, field, or polar plot restored in 2D mode.";
     importedDataStatus.classList.remove("status-error");
   }
   plot.set3DMode(is3d);
@@ -2413,6 +4252,93 @@ for (const input of [figureGridInput, figureAxesInput]) {
 for (const input of [figureFrameInput, figureTickInput, figureLegendInput]) {
   input.addEventListener("change", updateAxisAppearance);
 }
+for (const input of [
+  figureXTickPositionsInput,
+  figureYTickPositionsInput,
+  figureXTickFormatInput,
+  figureYTickFormatInput,
+  figureXTickPrecisionInput,
+  figureYTickPrecisionInput,
+  figureXMinorTicksInput,
+  figureYMinorTicksInput,
+  figureMinorTickCountInput,
+]) {
+  input.addEventListener("change", updateAdvancedAxisOptions);
+  input.addEventListener("input", updateAdvancedAxisOptions);
+}
+for (const input of [
+  figureSpineBottomInput,
+  figureSpineTopInput,
+  figureSpineLeftInput,
+  figureSpineRightInput,
+]) {
+  input.addEventListener("change", updateSpineOptions);
+}
+for (const input of [
+  figureColorbarNormalizationInput,
+  figureColorbarGammaInput,
+  figureColorbarExtendInput,
+]) {
+  input.addEventListener("change", updateColorbarOptions);
+  input.addEventListener("input", updateColorbarOptions);
+}
+
+// Tab switching
+function showFigureTab(tabName: string): void {
+  for (const button of figureTabButtons) {
+    const isActive = button.dataset.figureTab === tabName;
+    button.setAttribute("aria-selected", String(isActive));
+    if (isActive) button.setAttribute("active", "");
+    else button.removeAttribute("active");
+  }
+  for (const panel of figureTabPanels) {
+    panel.hidden = panel.id !== `figure-tab-${tabName}`;
+  }
+}
+for (const button of figureTabButtons) {
+  button.addEventListener("click", () => {
+    showFigureTab(button.dataset.figureTab ?? "general");
+  });
+}
+
+// Spine preset buttons
+function applySpinePreset(preset: string): void {
+  switch (preset) {
+    case "frame":
+      figureSpineBottomInput.checked = true;
+      figureSpineTopInput.checked = true;
+      figureSpineLeftInput.checked = true;
+      figureSpineRightInput.checked = true;
+      break;
+    case "axes":
+      figureSpineBottomInput.checked = true;
+      figureSpineTopInput.checked = false;
+      figureSpineLeftInput.checked = true;
+      figureSpineRightInput.checked = false;
+      break;
+    case "none":
+      figureSpineBottomInput.checked = false;
+      figureSpineTopInput.checked = false;
+      figureSpineLeftInput.checked = false;
+      figureSpineRightInput.checked = false;
+      break;
+  }
+  updateSpineOptions();
+}
+for (const button of figureSpinePresetButtons) {
+  button.addEventListener("click", () => {
+    applySpinePreset(button.dataset.spinePreset ?? "frame");
+  });
+}
+
+// Colorbar gamma conditional display
+function updateColorbarGammaVisibility(): void {
+  const isPower = figureColorbarNormalizationInput.value === "power";
+  figureColorbarPowerRow.hidden = !isPower;
+}
+figureColorbarNormalizationInput.addEventListener("change", updateColorbarGammaVisibility);
+updateColorbarGammaVisibility();
+
 figureStylePresetInput.addEventListener("change", () => {
   const preset = savedFigureStyles.find(
     (style) => style.name === figureStylePresetInput.value,
@@ -2424,8 +4350,36 @@ figureStylePresetInput.addEventListener("change", () => {
   figureFrameInput.checked = preset.showFrame;
   figureTickInput.value = preset.tickDirection;
   figureLegendInput.checked = preset.showLegend;
+  if (preset.xAxis) {
+    figureXTickPositionsInput.value = (preset.xAxis.tickPositions ?? []).join(", ");
+    figureXTickFormatInput.value = preset.xAxis.tickFormatter ?? "auto";
+    figureXTickPrecisionInput.value = String(preset.xAxis.tickPrecision ?? "");
+    figureXMinorTicksInput.checked = !!preset.xAxis.minorTicks;
+    figureMinorTickCountInput.value = String(preset.xAxis.minorTickCount ?? 4);
+  }
+  if (preset.yAxis) {
+    figureYTickPositionsInput.value = (preset.yAxis.tickPositions ?? []).join(", ");
+    figureYTickFormatInput.value = preset.yAxis.tickFormatter ?? "auto";
+    figureYTickPrecisionInput.value = String(preset.yAxis.tickPrecision ?? "");
+    figureYMinorTicksInput.checked = !!preset.yAxis.minorTicks;
+  }
+  if (preset.spines) {
+    figureSpineBottomInput.checked = preset.spines.some((s) => s.side === "bottom" && s.visible);
+    figureSpineTopInput.checked = preset.spines.some((s) => s.side === "top" && s.visible);
+    figureSpineLeftInput.checked = preset.spines.some((s) => s.side === "left" && s.visible);
+    figureSpineRightInput.checked = preset.spines.some((s) => s.side === "right" && s.visible);
+  }
+  if (preset.colorbar) {
+    figureColorbarNormalizationInput.value = preset.colorbar.normalization ?? "linear";
+    figureColorbarGammaInput.value = String(preset.colorbar.gamma ?? 1);
+    figureColorbarExtendInput.value = preset.colorbar.extend ?? "neither";
+  }
+  updateColorbarGammaVisibility();
   plot.setFigureTheme(preset.theme);
   updateAxisAppearance();
+  updateAdvancedAxisOptions();
+  updateSpineOptions();
+  updateColorbarOptions();
   status.textContent = `Applied figure style “${preset.name}”.`;
   status.classList.remove("status-error");
 });
@@ -2511,7 +4465,6 @@ sidebarResizer.addEventListener("keydown", (event) => {
 window.addEventListener("resize", () => resizeSidebar(sidebarWidth));
 resizeSidebar(sidebarWidth);
 
-addExpression("\\sin(x)");
 addExpression("", false);
 updateFigureOptions();
 requestAnimationFrame(() => {

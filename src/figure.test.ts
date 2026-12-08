@@ -4,6 +4,7 @@ import {
   renderFigureSvg,
   type FigureDocument,
 } from "./figure";
+import { lightenGraphColor } from "./graph-colors";
 
 function makeFigure(): FigureDocument {
   return {
@@ -56,6 +57,28 @@ describe("figure export model", () => {
 
     expect(svg).toContain('stroke-width="2"');
     expect(svg).toContain('stroke-dasharray="12 8"');
+  });
+
+  it("renders polar grids with concentric rings, radial spokes, and a circular aspect", () => {
+    const figure = makeFigure();
+    figure.panels[0].projection = "polar";
+    figure.panels[0].xAxis.label = "Angle (degrees)";
+    figure.panels[0].yAxis.label = "Radius";
+    const svg = renderFigureSvg(figure);
+
+    expect(svg).toContain("<circle");
+    expect(svg).toContain("30°");
+    expect(svg).toContain("Angle (degrees)");
+    expect(svg).not.toContain('font-size="11">-2</text>');
+  });
+
+  it("rejects polar projection on logarithmic axes", () => {
+    const figure = makeFigure();
+    figure.panels[0].projection = "polar";
+    figure.panels[0].xAxis.scale = "log";
+    figure.panels[0].xAxis.min = 1;
+    figure.panels[0].xAxis.max = 2;
+    expect(() => renderFigureSvg(figure)).toThrow(/unsupported projection or axis scale/);
   });
 
   it("exports data-anchored annotations with pixel offsets and arrows", () => {
@@ -113,6 +136,47 @@ describe("figure export model", () => {
     expect(svg).toContain('stroke="#2a4045"');
     expect(svg).toContain('stroke="#789097"');
     expect(svg).toContain('fill="#c4d2d3"');
+    expect(svg).toContain(`stroke="${lightenGraphColor("#14748a")}" stroke-width="2"`);
+    const line = figure.panels[0].primitives[0];
+    expect(line.kind).toBe("line");
+    if (line.kind === "line") expect(line.style.color).toBe("#14748a");
+  });
+
+  it("lightens marker fills and strokes for a night graph", () => {
+    const figure = makeFigure();
+    figure.theme = "night";
+    figure.panels[0].primitives.push({
+      kind: "marker",
+      id: "observation",
+      point: { x: 0, y: 0 },
+      style: { color: "#14748a", width: 1.5 },
+      shape: "DIAMOND",
+      size: 8,
+    });
+
+    const svg = renderFigureSvg(figure);
+    const color = lightenGraphColor("#14748a");
+
+    expect(svg).toContain(`<polygon points="`);
+    expect(svg).toContain(`fill="${color}" stroke="${color}"`);
+  });
+
+  it("lightens color-map stops and legend colors for a night graph", () => {
+    const figure = makeFigure();
+    figure.theme = "night";
+    figure.colorbar = { colorMap: "viridis", min: 0, max: 1, label: "value" };
+    figure.showLegend = true;
+    figure.legend = [{
+      label: "Series",
+      color: "#c45a3d",
+      width: 2,
+      dash: "SOLID",
+    }];
+
+    const svg = renderFigureSvg(figure);
+
+    expect(svg).toContain(`stop-color="${lightenGraphColor("#440154")}"`);
+    expect(svg).toContain(`stroke="${lightenGraphColor("#c45a3d")}" stroke-width="2"`);
   });
 
   it("omits grid and origin axes when disabled while keeping tick labels", () => {

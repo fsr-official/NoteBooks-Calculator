@@ -23,6 +23,27 @@ features that the Rust/WASM compiler and canvas actually implement.
 Unsupported native features must continue to produce diagnostics; they must
 not be silently ignored or displayed as if they worked.
 
+## DSL authoring UI (outside the compiler)
+
+The calculator loads its local CodeMirror editor only when DSL mode is opened.
+The editor provides line numbers, DSL syntax highlighting, completions for
+directives and attributes, insertable syntax examples, and inline compiler
+diagnostics. Diagnostic actions retain the compiler's symbolic code and
+source location and include a categorized explanation; the browser/WASM
+compiler does not expose operating-system process exit codes.
+
+Switching from MathLive to DSL converts the current expressions rather than
+seeding a separate example. Switching back converts the supported curve,
+style, slider, bounds, and theme subset. DSL-only content and imported tables
+are not translated into MathLive rows; the original DSL draft remains
+recoverable and the UI reports conversion limitations. When MathLive content
+changes after a DSL conversion, the previous DSL draft is retained as comments
+in the regenerated source. Expression rows can be added from the trailing
+blank field and reordered with drag-and-drop or keyboard arrow controls.
+These editor and conversion behaviors belong to the standalone calculator;
+they do not change either the production DSL compiler or the syntax accepted
+by the native compiler.
+
 ## Scientific figure export (outside the DSL)
 
 The MathLive editor can arrange expressions in one, two, or four panels and
@@ -37,14 +58,23 @@ plain text, not LaTeX typesetting. Export is disabled in 3D mode, and DSL mode
 remains single-panel. These controls are calculator features, not new syntax
 accepted by the production or native Desmos DSL.
 
-The MathLive expression panel's **Animate** control exports a slider sweep as
-a local GIF, using 2–60 frames, 20–1000 ms per frame, a maximum frame size of
-960 × 720 pixels, and a 20 MB output cap. The selected slider returns to its
-previous value after export. GIF animation is disabled in 3D mode and is not
-DSL syntax or a production compiler feature. EPS remains deferred because the
-current export does not embed fonts or typeset labels as LaTeX. MP4 remains
-deferred because WebCodecs codec support varies across browsers and devices;
-the evaluated browser toolkit would also add a substantial MPL-2.0 dependency.
+MathLive free-variable sliders default to bounds `-10` to `10` and step `0.1`;
+their lower bound, upper bound, and step can be edited in the expression
+controls. Each slider has a live **Play/Pause** action and playback speed
+choices from `0.5×` to `4×`; playback advances by the configured step and
+loops to the lower bound. DSL slider bounds and step remain defined by
+`slider=(min,max[,step])` in source, and their controls can also play live.
+The standalone versioned graph specification preserves expression slider
+bounds, step, and values.
+
+The **Animate** control also exports a slider sweep as a local GIF, using 2–60
+frames, 20–1000 ms per frame, a maximum frame size of 960 × 720 pixels, and a
+20 MB output cap. The selected slider returns to its previous value after
+export. GIF export is disabled in 3D mode and is not DSL syntax or a production
+compiler feature. EPS remains deferred because the current export does not
+embed fonts or typeset labels as LaTeX. MP4 remains deferred because WebCodecs
+codec support varies across browsers and devices; the evaluated browser
+toolkit would also add a substantial MPL-2.0 dependency.
 
 The standalone calculator's **Save JSON** and **Load JSON** controls use a
 separate versioned graph-spec format. It can preserve MathLive rows, DSL source
@@ -52,28 +82,119 @@ and slider values, styling, panels, viewports, 3D camera state, and bounded
 imported tables. This persistence format is calculator-only; it does not add
 JSON directives or data syntax to either DSL.
 
+## Figure presentation (Phase 5)
+
+The calculator now supports publication-quality figure controls for 2D output,
+maintaining parity across the Canvas renderer and SVG/PDF vector export.
+
+### Custom tick positions and formatters
+
+- **Major tick positions**: User-defined numeric positions for X and Y axes via
+  `xAxisTickPositions` and `yAxisTickPositions` (%settings). Values are
+  comma-separated numbers; positions outside the current viewport are ignored.
+- **Tick formatters**: Three modes per axis (`auto`, `scientific`, `fixed`)
+  via `xAxisTickFormatter` and `yAxisTickFormatter`. `auto` uses the native
+  scale-aware formatter. `scientific` forces exponential notation. `fixed`
+  uses fixed-point notation with precision controlled by
+  `xAxisTickPrecision` / `yAxisTickPrecision` (0–10 decimal places).
+- **Minor ticks**: Optional minor ticks enabled per axis via
+  `xAxisMinorTicks` / `yAxisMinorTicks` with configurable interval count
+  (`xAxisMinorTickCount` / `yAxisMinorTickCount`, 1–10 subdivisions per
+  major interval). Minor ticks render at half the major tick length and use
+  the current tick direction (inside/outside).
+
+These settings apply in MathLive mode via the Axis tab of the Figure panel and
+in DSL mode via the `%settings` keys above. They are preserved in the graph
+spec and style presets.
+
+### Configurable spines
+
+All four spines (top, bottom, left, right) can be shown or hidden independently
+via `spineTop`, `spineBottom`, `spineLeft`, `spineRight` (%settings keys).
+Spines render at the axis line positions in both Canvas and SVG/PDF output.
+The plot frame (`showFrame` in MathLive) is equivalent to showing all four
+spines; individual spine controls allow finer publication layouts such as
+floating axes or single-sided frames.
+
+### Colorbar normalization
+
+For plots with colorbars (heatmaps, pcolormesh, filled contours, hexbin,
+spectrograms, quiver/stream), the colorbar now supports four normalization
+types via `colorbarNormalization`:
+
+- `linear` (default) — uniform mapping
+- `log` — base-10 logarithmic mapping; requires positive data
+- `symlog` — symmetric logarithmic; linear near zero, logarithmic beyond
+  a threshold
+- `power` — power-law mapping with configurable `colorbarGamma` (default 1.0)
+
+The `colorbarExtend` setting (`neither`, `both`, `min`, `max`) controls
+whether out-of-range values show triangular extensions on the colorbar.
+
+All colorbar normalization modes render identically in Canvas and SVG/PDF
+export.
+
+### Canvas/SVG/PDF parity
+
+All figure presentation features (custom ticks, minor ticks, spines,
+colorbar normalization) produce visually identical output in:
+- The live Canvas 2D renderer
+- Vector SVG export
+- Vector PDF export
+
+This ensures publication figures match the interactive preview exactly.
+
 Local CSV and NumPy `.npy` files can also be imported in MathLive mode and
 mapped to numeric X/Y columns. Files are capped at 10 MB, CSV at 100,000 rows
 and 128 columns, and NumPy at 1,000,000 cells. Blank CSV cells become gaps;
-nonnumeric CSV columns are reported and skipped. NumPy accepts one- and
+nonnumeric CSV columns are retained for chart category labels. NumPy accepts one- and
 two-dimensional numeric arrays with supported 32/64-bit float or up-to-32-bit
 integer dtypes. Imported data is local to the browser and is not yet a DSL
-construct. In MathLive mode, imported Y values can also be summarized as
-automatic-bin histograms, Tukey box plots, or Gaussian-kernel violin plots.
-Paired X/Y data also supports bounded hexbin density with a count colorbar.
-These are 2D-only UI features, limited to 100,000 samples; they are not accepted
-by the native or production DSL. Imported pairs can also be interpreted as
-polar angle/radius values (radians, non-negative radius), and three distinct
-non-negative columns can be normalized into a ternary triangle. These
-coordinate transforms are local MathLive-mode features, not DSL syntax.
-Structured imported grids also support filled contours from Z values and
-quiver/stream plots from U/V vectors. Each field plot requires a complete
-rectilinear grid with every X/Y pair exactly once and 2–24 unique positions per
-axis (at most 576 samples); missing or duplicate cells are rejected. Field
+construct. In MathLive mode, imported X/Y values can also be drawn as
+single-series bars; each X position must be distinct and both axes must be
+linear. Grouped and stacked bars compare two selected Y columns and can label
+categories from a retained text column. Pie/donut charts use non-negative Y
+values for 2–32 labeled slices. Fill-between plots shade the region between two
+Y columns at strictly increasing X positions, split crossings, and leave gaps
+at missing samples. These plot families require linear axes, are limited to
+100,000 rows, and are not DSL constructs. Imported Y values can also be
+summarized as automatic-bin histograms, Tukey box plots, or Gaussian-kernel
+violin plots. Histograms support shared bins across two Y columns, optional
+non-negative weights, cumulative counts, and per-series density normalization;
+missing weight rows are skipped, while negative or zero-total weights are
+rejected. Paired X/Y data also supports bounded hexbin density with a count colorbar.
+Error bands use Y2 as a non-negative symmetric half-width. Confidence ellipses
+show estimated bivariate-normal coverage at 90%, 95%, or 99% and require
+nonzero variation in both coordinates. The imported-data panel reports
+descriptive summaries and Pearson correlation for applicable paired plots;
+these are summaries, not inferential tests.
+These are 2D-only UI features, limited to 100,000 source samples; they are not
+accepted by the native or production DSL. Imported pairs can also be
+interpreted as polar angle/radius values (radians, non-negative radius) and
+drawn on a circular polar grid with degree-labeled spokes. Polar views preserve
+equal X/Y scale and require linear axes. Three distinct non-negative columns
+can instead be normalized into a ternary triangle. These coordinate plots are
+local MathLive-mode features, not DSL syntax.
+
+Structured imported grids support filled contours, heatmaps, pcolormesh, and
+quiver/stream plots. Each requires a complete rectilinear grid with every X/Y
+pair exactly once and 2–24 unique positions per axis (at most 576 samples);
+missing or duplicate cells are rejected. Heatmap values are centered on their
+coordinates with edges inferred from neighboring positions. Pcolormesh values
+are placed at grid vertices and each cell uses the mean of its four corner
+values. Filled contours use eight piecewise-linear bands. Triangulated contours
+accept up to 1,000 scattered, distinct, non-collinear X/Y/Z samples and
+interpolate over a Delaunay triangulation without extrapolating beyond its
+convex hull.
+
+Spectrograms compute a local Hann-window short-time Fourier transform from
+192–8,192 strictly increasing, evenly spaced time/signal samples. They use a
+fixed 128-sample window, a 64-sample hop, single-sided magnitude in decibels,
+and at most 20,000 output cells. Scalar fields, vector fields, and
+spectrograms support the selected color maps and optional colorbars; all these
 plots require linear axes, are limited to 2D, and are not DSL constructs.
-Filled contours use eight color bands with piecewise-linear triangular
-interpolation and an optional scalar colorbar. Quiver arrows are scaled to grid
-spacing; streamlines use bounded integration and seed counts.
+Quiver arrows are scaled to grid spacing; streamlines use bounded integration
+and seed counts.
 
 ## Native 3D mode
 
@@ -162,6 +283,26 @@ or sliders are rendered. Shared scalar definitions may call previously
 defined named functions. Points depending on graph coordinates and lists are
 not native-renderable yet; passing those lines through the general DSL
 compiler does not make them supported graphs.
+
+The evaluator supports bounded list literals (`[1,2,3]`), inclusive
+`range(start,end[,step])`, one-based indexing, and `nth(list,index)`. The
+`sum`, `product`, `mean`, `median`, population `stdev`, and `count` reducers
+accept lists and ranges; list/range results are capped at 4,096 values. List
+values can be used as reducer inputs but are not renderable point coordinates.
+Selected scalar helpers also work in supported expressions:
+`percentof(part,whole)`, `slope(xs,ys)`, `intercept(xs,ys)`, and `r2(xs,ys)`.
+The common `normalpdf/cdf`, `binomialpdf/cdf`, and `uniformpdf/cdf`
+functions are available; binomial trial counts are capped at 1,024.
+`random(seed)` and `normalrandom(seed)` are deterministic for the supplied
+finite seed. Postfix `%` converts a percentage to a fraction, and explicit
+LaTeX degree suffixes such as `30^{\circ}` are honored independently of the
+DSL degree-mode setting.
+
+`Ans` is a MathLive-mode feature only: in 2D it samples the preceding visible
+curve at matching positions and requires both rows to use the same independent
+axis. It is not a DSL variable or a free-variable slider. Symbolic derivative
+notation remains unsupported; no numerical derivative approximation is
+presented as symbolic differentiation.
 
 The native 2D renderer supports piecewise expressions with comparison
 conditions and an optional fallback value. A piecewise expression without a
@@ -268,6 +409,20 @@ are errors rather than silently ignored values.
 | `xAxisLabel`, `yAxisLabel` | String | **Rendered** beside the positive ends of the axes |
 | `degreeMode` | Boolean | **Rendered**; affects direct and inverse trigonometric functions in DSL expressions |
 | `theme` | `paper`, `night`, `monochrome` | **Rendered** in 2D canvas and SVG/PDF output |
+| `xAxisTickPositions` | Comma-separated numbers | **Rendered**; custom major tick positions for X axis |
+| `yAxisTickPositions` | Comma-separated numbers | **Rendered**; custom major tick positions for Y axis |
+| `xAxisTickFormatter` | `auto`, `scientific`, `fixed` | **Rendered**; tick label format for X axis |
+| `yAxisTickFormatter` | `auto`, `scientific`, `fixed` | **Rendered**; tick label format for Y axis |
+| `xAxisTickPrecision` | Integer 0–10 | **Rendered**; decimal places for fixed formatter on X axis |
+| `yAxisTickPrecision` | Integer 0–10 | **Rendered**; decimal places for fixed formatter on Y axis |
+| `xAxisMinorTicks` | Boolean | **Rendered**; enable minor ticks on X axis |
+| `yAxisMinorTicks` | Boolean | **Rendered**; enable minor ticks on Y axis |
+| `xAxisMinorTickCount` | Integer 1–10 | **Rendered**; number of minor tick intervals on X axis |
+| `yAxisMinorTickCount` | Integer 1–10 | **Rendered**; number of minor tick intervals on Y axis |
+| `spineTop`, `spineBottom`, `spineLeft`, `spineRight` | Boolean | **Rendered**; visibility of each spine |
+| `colorbarNormalization` | `linear`, `log`, `symlog`, `power` | **Rendered**; colorbar normalization type |
+| `colorbarGamma` | Positive number | **Rendered**; gamma for power normalization (default 1) |
+| `colorbarExtend` | `neither`, `both`, `min`, `max` | **Rendered**; colorbar extension for out-of-range values |
 
 `showGrid`, `showXAxis`, `showYAxis`, `polarMode`, `xAxisScale`, and
 `yAxisScale` are deferred in the 2D reference and are not accepted settings.

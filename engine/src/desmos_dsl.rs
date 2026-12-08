@@ -944,8 +944,7 @@ fn parse_native_variable_definition(
             .ok()?;
     }
     let variable_usage = expression.variable_usage();
-    if (name.starts_with("y_") && variable_usage.0)
-        || (name.starts_with("x_") && variable_usage.1)
+    if (name.starts_with("y_") && variable_usage.0) || (name.starts_with("x_") && variable_usage.1)
     {
         return None;
     }
@@ -992,10 +991,9 @@ fn contains_native_vector_reference(source: &str, name: &str) -> bool {
         let end = start + name.len();
         let previous_is_identifier = start > 0
             && source.as_bytes()[start - 1].is_ascii_alphanumeric()
-                || start > 0 && source.as_bytes()[start - 1] == b'_';
+            || start > 0 && source.as_bytes()[start - 1] == b'_';
         let next_is_identifier = end < source.len()
-            && (source.as_bytes()[end].is_ascii_alphanumeric()
-                || source.as_bytes()[end] == b'_');
+            && (source.as_bytes()[end].is_ascii_alphanumeric() || source.as_bytes()[end] == b'_');
         let is_component = source[end..].starts_with(".x") || source[end..].starts_with(".y");
         !previous_is_identifier && !next_is_identifier && !is_component
     })
@@ -1201,12 +1199,9 @@ fn parse_native_vector_source(
         .filter_map(|name| {
             let (start, _) = source.match_indices(name).find(|(start, _)| {
                 contains_native_vector_reference(&source[*start..], name)
-                    && source[..*start]
-                        .as_bytes()
-                        .last()
-                        .is_none_or(|character| {
-                            !character.is_ascii_alphanumeric() && *character != b'_'
-                        })
+                    && source[..*start].as_bytes().last().is_none_or(|character| {
+                        !character.is_ascii_alphanumeric() && *character != b'_'
+                    })
             })?;
             Some((name, start))
         })
@@ -1813,9 +1808,7 @@ impl NativeDomainRestriction {
                 .evaluate_with_variables(0.0, variables, degree_mode);
             (value, bound)
         } else {
-            let value = self
-                .bound
-                .evaluate_with_xy(x, y, variables, degree_mode);
+            let value = self.bound.evaluate_with_xy(x, y, variables, degree_mode);
             let Some(condition_rhs) = self.condition_rhs.as_ref() else {
                 return false;
             };
@@ -2171,10 +2164,7 @@ fn compile_native_table(
             );
             return None;
         }
-        let plot_type = match (
-            x_column.plot_type.as_deref(),
-            y_column.plot_type.as_deref(),
-        ) {
+        let plot_type = match (x_column.plot_type.as_deref(), y_column.plot_type.as_deref()) {
             (Some(x), Some(y)) if x != y => {
                 table_error(
                     diagnostics,
@@ -3664,12 +3654,10 @@ pub fn compile_native_desmos_dsl_with_mode(source: &str, is_3d: bool) -> NativeC
             .replace(r"\right", "")
             .replace(r"\ ", "")
             .replace(r"\cdot", "*");
-        let has_scaled_pair = native_coordinate_pair_indices(&normalized).is_some_and(
-            |(open, close)| {
-                !normalized[..open].trim().is_empty()
-                    && normalized[close + 1..].trim().is_empty()
-            },
-        );
+        let has_scaled_pair =
+            native_coordinate_pair_indices(&normalized).is_some_and(|(open, close)| {
+                !normalized[..open].trim().is_empty() && normalized[close + 1..].trim().is_empty()
+            });
         if has_scaled_pair
             && super::compile_with_native_symbols(body, &function_names, &variable_names).is_err()
         {
@@ -3684,9 +3672,7 @@ pub fn compile_native_desmos_dsl_with_mode(source: &str, is_3d: bool) -> NativeC
                 let normalized = normalize_native_vector_source(body);
                 vector_names
                     .iter()
-                    .any(|vector_name| {
-                        contains_native_vector_reference(&normalized, vector_name)
-                    })
+                    .any(|vector_name| contains_native_vector_reference(&normalized, vector_name))
             })
             .map(|(name, _)| name.clone())
             .collect::<Vec<_>>();
@@ -5549,8 +5535,7 @@ fn resolve_native_variables(
     for (name, index) in &definition_indexes {
         let expression = &document.expressions[*index];
         let definition_is_resolved = if expression.vector_ast.is_some() {
-            values.contains_key(&format!("{name}.x"))
-                && values.contains_key(&format!("{name}.y"))
+            values.contains_key(&format!("{name}.x")) && values.contains_key(&format!("{name}.y"))
         } else {
             values.contains_key(name)
         };
@@ -5578,9 +5563,11 @@ fn resolve_native_variables(
             let x = x_ast.evaluate_with_variables(0.0, &values, degree_mode);
             let y = y_ast.evaluate_with_variables(0.0, &values, degree_mode);
             if x.is_finite() && y.is_finite() {
-                if expression.domain_restrictions.iter().all(|restriction| {
-                    restriction.contains(x, y, &values, degree_mode)
-                }) {
+                if expression
+                    .domain_restrictions
+                    .iter()
+                    .all(|restriction| restriction.contains(x, y, &values, degree_mode))
+                {
                     expression.point = Some(NativePoint { x, y });
                 }
             } else {
@@ -6900,7 +6887,10 @@ y_{net}=\tan\left(\arctan\left(-\frac{Ra_{ang}}{R\left(v_{ang}\right)^{2}}\right
         assert!(result.ok, "{:?}", result.diagnostics);
         assert_eq!(result.paths.len(), 1);
         assert_eq!(result.samples.len(), 5);
-        assert!(result.paths.iter().all(|path| path.points.iter().any(Option::is_some)));
+        assert!(result
+            .paths
+            .iter()
+            .all(|path| path.points.iter().any(Option::is_some)));
         assert!(result
             .samples
             .iter()
@@ -7075,12 +7065,10 @@ y_{net}=\tan\left(\arctan\left(-\frac{Ra_{ang}}{R\left(v_{ang}\right)^{2}}\right
 
         let invalid_theme = compile_desmos_dsl("%settings theme=thermal\n@line: y=x");
         assert!(!invalid_theme.ok);
-        assert!(
-            invalid_theme
-                .diagnostics
-                .iter()
-                .any(|entry| entry.code == "E_BAD_ENUM")
-        );
+        assert!(invalid_theme
+            .diagnostics
+            .iter()
+            .any(|entry| entry.code == "E_BAD_ENUM"));
     }
 
     #[test]

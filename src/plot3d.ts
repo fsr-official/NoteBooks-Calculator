@@ -2,6 +2,7 @@ import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import type { Viewport } from "./viewport";
 import { expandStepPoints } from "./series";
+import { lightenGraphColor } from "./graph-colors";
 
 export type Plot3DExpression = {
   id: string;
@@ -183,6 +184,7 @@ export class Plot3D {
   private cameraDistance = 22;
   private expressions: Plot3DExpression[] = [];
   private samples = new Map<string, Plot3DSample>();
+  private darkMode = false;
 
   constructor(private readonly container: HTMLElement) {
     this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
@@ -267,6 +269,20 @@ export class Plot3D {
       this.controls.update();
       this.cameraInitialized = true;
     }
+  }
+
+  setDarkMode(dark: boolean): void {
+    if (this.darkMode === dark) return;
+    this.darkMode = dark;
+    const background = dark ? "#14262b" : "#fbfcf9";
+    this.renderer.setClearColor(background);
+    this.scene.background = new THREE.Color(background);
+    this.drawAxes();
+    this.drawExpressions();
+  }
+
+  private graphColor(color: string): string {
+    return this.darkMode ? lightenGraphColor(color) : color;
   }
 
   resize(): void {
@@ -415,8 +431,8 @@ export class Plot3D {
     const divisions = 10;
     const horizontalLabel = this.plane === "yz" ? "y" : "x";
     const verticalLabel = this.plane === "xy" ? "y" : "z";
-    const horizontalColor = horizontalLabel === "x" ? "#bc5650" : "#478963";
-    const verticalColor = verticalLabel === "y" ? "#478963" : "#3d75a6";
+    const horizontalColor = this.graphColor(horizontalLabel === "x" ? "#bc5650" : "#478963");
+    const verticalColor = this.graphColor(verticalLabel === "y" ? "#478963" : "#3d75a6");
     const gridPoint = (horizontal: number, vertical: number) =>
       planePoint(horizontal, vertical, this.plane, this.axes, this.zScale);
 
@@ -427,11 +443,11 @@ export class Plot3D {
         ((this.viewport.yMax - this.viewport.yMin) * index) / divisions;
       const xGrid = makeLine(
         [gridPoint(horizontal, this.viewport.yMin), gridPoint(horizontal, this.viewport.yMax)],
-        "#dfe6e2",
+        this.darkMode ? "#2a4045" : "#dfe6e2",
       );
       const yGrid = makeLine(
         [gridPoint(this.viewport.xMin, vertical), gridPoint(this.viewport.xMax, vertical)],
-        "#dfe6e2",
+        this.darkMode ? "#2a4045" : "#dfe6e2",
       );
       if (xGrid) this.axesGroup.add(xGrid);
       if (yGrid) this.axesGroup.add(yGrid);
@@ -477,11 +493,11 @@ export class Plot3D {
                 new THREE.Vector3(xMin, 0, 0),
                 new THREE.Vector3(xMax, 0, 0),
               ],
-        color: this.plane === "xy"
+        color: this.graphColor(this.plane === "xy"
           ? "#3d75a6"
           : this.plane === "xz"
             ? "#478963"
-            : "#bc5650",
+            : "#bc5650"),
         label: this.plane === "xy" ? "z" : this.plane === "xz" ? "y" : "x",
         position: this.plane === "xy"
           ? new THREE.Vector3(0, 0, zMax)
@@ -505,7 +521,8 @@ export class Plot3D {
     for (const expression of this.expressions) {
       if (!expression.visible) continue;
       const sample = this.samples.get(expression.id);
-      if (sample?.surface) this.drawSurface(sample.surface, expression.color);
+      const color = this.graphColor(expression.color);
+      if (sample?.surface) this.drawSurface(sample.surface, color);
       if (sample?.samples) {
         const curvePlane = expression.plane ?? this.plane;
         const firstAxisLog = curvePlane === "yz" ? this.axes.yLogScale : this.axes.xLogScale;
@@ -525,7 +542,7 @@ export class Plot3D {
           const y = expression.independentVariable === "y" ? input : value;
           return planePoint(x, y, curvePlane, this.axes, this.zScale);
         });
-        const line = makeLine(points, expression.color, 1);
+        const line = makeLine(points, color, 1);
         if (line) this.graphGroup.add(line);
       }
       if (sample?.path) {
@@ -541,24 +558,24 @@ export class Plot3D {
             ),
           );
         }
-        const line = makeLine(points, expression.color, 1);
+        const line = makeLine(points, color, 1);
         if (line) this.graphGroup.add(line);
       }
       if (expression.vector) {
-        this.drawVector(expression.vector, expression.color, expression.plane ?? this.plane);
+        this.drawVector(expression.vector, color, expression.plane ?? this.plane);
         if (expression.transformedVector) {
           this.drawVector(
             expression.transformedVector,
-            expression.color,
+            color,
             expression.plane ?? this.plane,
             0.45,
           );
         }
       }
       if (expression.vector3) {
-        this.drawVector3(expression.vector3, expression.color);
+        this.drawVector3(expression.vector3, color);
         if (expression.showLabel) {
-          const label = makeLabel(expression.label ?? expression.id, expression.color);
+          const label = makeLabel(expression.label ?? expression.id, color);
           label.position.copy(this.point3(expression.vector3.to));
           this.graphGroup.add(label);
         }
@@ -573,7 +590,7 @@ export class Plot3D {
         );
         const sphere = new THREE.Mesh(
           new THREE.SphereGeometry(0.08, 12, 8),
-          new THREE.MeshStandardMaterial({ color: expression.color }),
+          new THREE.MeshStandardMaterial({ color }),
         );
         sphere.position.copy(point);
         this.graphGroup.add(sphere);
@@ -583,19 +600,19 @@ export class Plot3D {
         if (![point.x, point.y, point.z].every(Number.isFinite)) continue;
         const sphere = new THREE.Mesh(
           new THREE.SphereGeometry(0.09, 12, 8),
-          new THREE.MeshStandardMaterial({ color: expression.color }),
+          new THREE.MeshStandardMaterial({ color }),
         );
         sphere.position.copy(point);
         this.graphGroup.add(sphere);
         if (expression.showLabel) {
-          const label = makeLabel(expression.label ?? expression.id, expression.color);
+          const label = makeLabel(expression.label ?? expression.id, color);
           label.position.copy(point).add(new THREE.Vector3(0.15, 0.15, 0.15));
           this.graphGroup.add(label);
         }
       }
       for (const series of expression.tableSeries ?? []) {
         if (!series.visible) continue;
-        const color = series.color ?? expression.color;
+        const color = this.graphColor(series.color ?? expression.color);
         const plotType = series.plotType ?? "LINE";
         if (series.xErrors || series.yErrors) {
           const errors: Array<[THREE.Vector3, THREE.Vector3]> = [];

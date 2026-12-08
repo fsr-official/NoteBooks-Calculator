@@ -10,6 +10,7 @@ const MAX_EXPRESSION_BYTES: usize = 1024;
 const MAX_SAMPLES: usize = 8192;
 const MAX_SURFACE_SAMPLES: usize = 256;
 const MAX_PARSE_DEPTH: usize = 64;
+const MAX_LIST_ITEMS: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Token {
@@ -30,9 +31,13 @@ enum Token {
     Close,
     OpenBrace,
     CloseBrace,
+    OpenBracket,
+    CloseBracket,
     Colon,
     Comma,
     Dot,
+    Percent,
+    Degree,
     Underscore,
     Factorial,
     AbsOpen,
@@ -95,6 +100,30 @@ enum Expr {
         cases: Vec<(Expr, Expr)>,
         default: Option<Box<Expr>>,
     },
+    List(Vec<Expr>),
+    Range {
+        start: Box<Expr>,
+        end: Box<Expr>,
+        step: Box<Expr>,
+    },
+    ListIndex {
+        list: Box<Expr>,
+        index: Box<Expr>,
+    },
+    Reduce {
+        op: Reducer,
+        values: Vec<Expr>,
+    },
+    AdvancedCall {
+        name: String,
+        arguments: Vec<Expr>,
+    },
+    Distribution {
+        kind: Distribution,
+        parameters: Vec<Expr>,
+    },
+    Degrees(Box<Expr>),
+    Percent(Box<Expr>),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -111,6 +140,28 @@ enum ComparisonOp {
 enum MinMaxOp {
     Minimum,
     Maximum,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Reducer {
+    Sum,
+    Product,
+    Mean,
+    Median,
+    PopulationStdDev,
+    Count,
+    Minimum,
+    Maximum,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Distribution {
+    Normal,
+    NormalCdf,
+    Binomial,
+    BinomialCdf,
+    Uniform,
+    UniformCdf,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -203,6 +254,255 @@ impl Expr {
         self.evaluate_with_angle_mode(input, false)
     }
 
+    fn bounded_range(start: f64, end: f64, step: f64) -> Option<Vec<f64>> {
+        if !start.is_finite()
+            || !end.is_finite()
+            || !step.is_finite()
+            || step == 0.0
+            || ((end - start).signum() != 0.0 && (end - start).signum() != step.signum())
+        {
+            return None;
+        }
+        let quotient = (end - start) / step;
+        if !quotient.is_finite() || quotient < 0.0 {
+            return None;
+        }
+        let tolerance = f64::EPSILON * quotient.abs().max(1.0) * 4.0;
+        let last_index = (quotient + tolerance).floor();
+        if last_index + 1.0 > MAX_LIST_ITEMS as f64 {
+            return None;
+        }
+        let mut values = Vec::with_capacity(last_index as usize + 1);
+        for index in 0..=last_index as usize {
+            let value = start + index as f64 * step;
+            if !value.is_finite() {
+                return None;
+            }
+            values.push(value);
+        }
+        Some(values)
+    }
+
+    fn evaluate_reducer(op: Reducer, values: &[f64]) -> f64 {
+        if values.iter().any(|value| !value.is_finite()) {
+            return f64::NAN;
+        }
+        if values.is_empty() {
+            return match op {
+                Reducer::Sum | Reducer::Count => 0.0,
+                Reducer::Product => 1.0,
+                _ => f64::NAN,
+            };
+        }
+        match op {
+            Reducer::Sum => values.iter().sum(),
+            Reducer::Product => values.iter().product(),
+            Reducer::Mean => values.iter().sum::<f64>() / values.len() as f64,
+            Reducer::Median => {
+                let mut sorted = values.to_vec();
+                sorted.sort_by(f64::total_cmp);
+                let middle = sorted.len() / 2;
+                if sorted.len() % 2 == 0 {
+                    (sorted[middle - 1] + sorted[middle]) / 2.0
+                } else {
+                    sorted[middle]
+                }
+            }
+            Reducer::PopulationStdDev => {
+                let mean = values.iter().sum::<f64>() / values.len() as f64;
+                (values
+                    .iter()
+                    .map(|value| (value - mean).powi(2))
+                    .sum::<f64>()
+                    / values.len() as f64)
+                    .sqrt()
+            }
+            Reducer::Count => values.len() as f64,
+            Reducer::Minimum => values.iter().copied().fold(f64::INFINITY, f64::min),
+            Reducer::Maximum => values.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+        }
+    }
+
+    fn evaluate_advanced_call(
+        name: &str,
+        arguments: &[Expr],
+        x: f64,
+        y: f64,
+        variables: &HashMap<String, f64>,
+        degree_mode: bool,
+    ) -> f64 {
+        let values: Vec<f64> = arguments
+            .iter()
+            .map(|argument| argument.evaluate_with_xy(x, y, variables, degree_mode))
+            .collect();
+        match name {
+            "percentof" if values.len() == 2 => values[0] * values[1] / 100.0,
+            "nth" if values.len() == 2 => {
+                if values[1].is_finite() && values[1].fract() == 0.0 && values[1] >= 1.0 {
+                    arguments[0]
+                        .evaluate_list_with_xy(x, y, variables, degree_mode)
+                        .and_then(|list| list.get(values[1] as usize - 1).copied())
+                        .unwrap_or(f64::NAN)
+                } else {
+                    f64::NAN
+                }
+            }
+            "random" if values.len() == 1 && values[0].is_finite() => {
+                Self::seeded_uniform(values[0].to_bits())
+            }
+            "normalrandom" if values.len() == 1 && values[0].is_finite() => {
+                let seed = values[0].to_bits();
+                let first = Self::seeded_uniform(seed).max(f64::MIN_POSITIVE);
+                let second = Self::seeded_uniform(seed.wrapping_add(1));
+                (-2.0 * first.ln()).sqrt() * (std::f64::consts::TAU * second).cos()
+            }
+            "slope" | "intercept" | "r2" if arguments.len() == 2 => {
+                let Some(xs) = arguments[0].evaluate_list_with_xy(x, y, variables, degree_mode)
+                else {
+                    return f64::NAN;
+                };
+                let Some(ys) = arguments[1].evaluate_list_with_xy(x, y, variables, degree_mode)
+                else {
+                    return f64::NAN;
+                };
+                Self::regression_statistic(name, &xs, &ys)
+            }
+            _ => f64::NAN,
+        }
+    }
+
+    fn seeded_uniform(seed: u64) -> f64 {
+        let mut value = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        value ^= value >> 31;
+        (value >> 11) as f64 / (1_u64 << 53) as f64
+    }
+
+    fn regression_statistic(name: &str, xs: &[f64], ys: &[f64]) -> f64 {
+        if xs.len() != ys.len()
+            || xs.len() < 2
+            || xs.len() > MAX_LIST_ITEMS
+            || xs.iter().chain(ys).any(|value| !value.is_finite())
+        {
+            return f64::NAN;
+        }
+        let x_mean = xs.iter().sum::<f64>() / xs.len() as f64;
+        let y_mean = ys.iter().sum::<f64>() / ys.len() as f64;
+        let covariance = xs
+            .iter()
+            .zip(ys)
+            .map(|(x, y)| (x - x_mean) * (y - y_mean))
+            .sum::<f64>();
+        let x_variance = xs.iter().map(|x| (x - x_mean).powi(2)).sum::<f64>();
+        let y_variance = ys.iter().map(|y| (y - y_mean).powi(2)).sum::<f64>();
+        if x_variance == 0.0 {
+            return f64::NAN;
+        }
+        let slope = covariance / x_variance;
+        let intercept = y_mean - slope * x_mean;
+        match name {
+            "slope" => slope,
+            "intercept" => intercept,
+            "r2" if y_variance == 0.0 => f64::NAN,
+            "r2" => ((covariance * covariance) / (x_variance * y_variance)).clamp(0.0, 1.0),
+            _ => f64::NAN,
+        }
+    }
+
+    fn normal_cdf(value: f64) -> f64 {
+        if !value.is_finite() {
+            return if value.is_sign_positive() { 1.0 } else { 0.0 };
+        }
+        if value == 0.0 {
+            return 0.5;
+        }
+        let z = value.abs() / std::f64::consts::SQRT_2;
+        let t = 1.0 / (1.0 + 0.327_591_1 * z);
+        let erf = 1.0
+            - (((((1.061_405_429 * t - 1.453_152_027) * t + 1.421_413_741) * t - 0.284_496_736)
+                * t
+                + 0.254_829_592)
+                * t)
+                * (-z * z).exp();
+        0.5 * (1.0 + erf.copysign(value))
+    }
+
+    fn distribution_value(kind: Distribution, values: &[f64]) -> f64 {
+        match (kind, values) {
+            (Distribution::Normal, [x, mean, deviation])
+                if deviation.is_finite() && *deviation > 0.0 =>
+            {
+                let z = (x - mean) / deviation;
+                (-0.5 * z * z).exp() / (deviation * (2.0 * std::f64::consts::PI).sqrt())
+            }
+            (Distribution::Binomial, [k, n, probability])
+                if n.is_finite()
+                    && n.fract() == 0.0
+                    && *n >= 0.0
+                    && *n <= 1024.0
+                    && k.is_finite()
+                    && k.fract() == 0.0
+                    && *k >= 0.0
+                    && *k <= *n
+                    && probability.is_finite()
+                    && (0.0..=1.0).contains(probability) =>
+            {
+                let n = *n as u64;
+                let k = *k as u64;
+                let reduced_k = k.min(n - k);
+                let coefficient = (1..=reduced_k).fold(1.0, |result, index| {
+                    result * (n - reduced_k + index) as f64 / index as f64
+                });
+                coefficient * probability.powf(k as f64) * (1.0 - probability).powf((n - k) as f64)
+            }
+            (Distribution::NormalCdf, [x, mean, deviation])
+                if deviation.is_finite() && *deviation > 0.0 =>
+            {
+                Self::normal_cdf((x - mean) / deviation)
+            }
+            (Distribution::BinomialCdf, [k, n, probability])
+                if n.is_finite()
+                    && n.fract() == 0.0
+                    && *n >= 0.0
+                    && *n <= 1024.0
+                    && k.is_finite()
+                    && probability.is_finite()
+                    && (0.0..=1.0).contains(probability) =>
+            {
+                if *k < 0.0 {
+                    0.0
+                } else {
+                    let upper = (*k).floor().min(*n) as u64;
+                    (0..=upper)
+                        .map(|amount| {
+                            Self::distribution_value(
+                                Distribution::Binomial,
+                                &[amount as f64, *n, *probability],
+                            )
+                        })
+                        .sum::<f64>()
+                        .min(1.0)
+                }
+            }
+            (Distribution::Uniform, [x, lower, upper])
+                if lower.is_finite() && upper.is_finite() && lower < upper =>
+            {
+                if x < lower || x > upper {
+                    0.0
+                } else {
+                    1.0 / (upper - lower)
+                }
+            }
+            (Distribution::UniformCdf, [x, lower, upper])
+                if lower.is_finite() && upper.is_finite() && lower < upper =>
+            {
+                ((x - lower) / (upper - lower)).clamp(0.0, 1.0)
+            }
+            _ => f64::NAN,
+        }
+    }
+
     fn evaluate_with_angle_mode(&self, input: f64, degree_mode: bool) -> f64 {
         self.evaluate_with_variables(input, &HashMap::new(), degree_mode)
     }
@@ -244,8 +544,9 @@ impl Expr {
                 }
             }
             Expr::Function { op, value } => {
+                let explicit_degrees = matches!(value.as_ref(), Expr::Degrees(_));
                 let value = value.evaluate_with_xy(x, y, variables, degree_mode);
-                let angle = if degree_mode {
+                let angle = if degree_mode && !explicit_degrees {
                     value.to_radians()
                 } else {
                     value
@@ -396,8 +697,7 @@ impl Expr {
                 let mut total = 0.0;
                 for sample in 0..=STEPS {
                     scoped_variables.insert(index.clone(), start + sample as f64 * step);
-                    let value =
-                        body.evaluate_with_xy(x, y, &scoped_variables, degree_mode);
+                    let value = body.evaluate_with_xy(x, y, &scoped_variables, degree_mode);
                     if !value.is_finite() {
                         return f64::NAN;
                     }
@@ -448,6 +748,112 @@ impl Expr {
                     value.evaluate_with_xy(x, y, variables, degree_mode)
                 })
             }
+            Expr::List(_) | Expr::Range { .. } => f64::NAN,
+            Expr::Distribution { kind, parameters } => Self::distribution_value(
+                *kind,
+                &parameters
+                    .iter()
+                    .map(|value| value.evaluate_with_xy(x, y, variables, degree_mode))
+                    .collect::<Vec<_>>(),
+            ),
+            Expr::ListIndex { list, index } => {
+                let values = list.evaluate_list_with_xy(x, y, variables, degree_mode);
+                let index = index.evaluate_with_xy(x, y, variables, degree_mode);
+                if !index.is_finite() || index.fract() != 0.0 || index < 1.0 {
+                    return f64::NAN;
+                }
+                values
+                    .and_then(|values| values.get(index as usize - 1).copied())
+                    .unwrap_or(f64::NAN)
+            }
+            Expr::Reduce { op, values } => {
+                let mut numbers = Vec::new();
+                for value in values {
+                    if let Some(list) = value.evaluate_list_with_xy(x, y, variables, degree_mode) {
+                        numbers.extend(list);
+                    } else {
+                        numbers.push(value.evaluate_with_xy(x, y, variables, degree_mode));
+                    }
+                    if numbers.len() > MAX_LIST_ITEMS {
+                        return f64::NAN;
+                    }
+                }
+                Self::evaluate_reducer(*op, &numbers)
+            }
+            Expr::AdvancedCall { name, arguments } => {
+                Self::evaluate_advanced_call(name, arguments, x, y, variables, degree_mode)
+            }
+            Expr::Degrees(value) => value
+                .evaluate_with_xy(x, y, variables, degree_mode)
+                .to_radians(),
+            Expr::Percent(value) => value.evaluate_with_xy(x, y, variables, degree_mode) / 100.0,
+        }
+    }
+
+    fn evaluate_list_with_xy(
+        &self,
+        x: f64,
+        y: f64,
+        variables: &HashMap<String, f64>,
+        degree_mode: bool,
+    ) -> Option<Vec<f64>> {
+        match self {
+            Expr::List(values) => Some(
+                values
+                    .iter()
+                    .map(|value| value.evaluate_with_xy(x, y, variables, degree_mode))
+                    .collect(),
+            ),
+            Expr::Range { start, end, step } => {
+                let start = start.evaluate_with_xy(x, y, variables, degree_mode);
+                let end = end.evaluate_with_xy(x, y, variables, degree_mode);
+                let step = step.evaluate_with_xy(x, y, variables, degree_mode);
+                Self::bounded_range(start, end, step)
+            }
+            _ => None,
+        }
+    }
+
+    fn requires_ans(&self) -> bool {
+        match self {
+            Expr::Variable(name) => name == "Ans",
+            Expr::Unary { value, .. }
+            | Expr::Function { value, .. }
+            | Expr::Factorial(value)
+            | Expr::Degrees(value)
+            | Expr::Percent(value) => value.requires_ans(),
+            Expr::Binary { left, right, .. } => left.requires_ans() || right.requires_ans(),
+            Expr::Binomial { n, k }
+            | Expr::MinMax {
+                left: n, right: k, ..
+            } => n.requires_ans() || k.requires_ans(),
+            Expr::Summation {
+                start, end, body, ..
+            }
+            | Expr::Integral {
+                start, end, body, ..
+            } => start.requires_ans() || end.requires_ans() || body.requires_ans(),
+            Expr::UserFunctionCall { argument, .. } => argument.requires_ans(),
+            Expr::ComparisonChain { operands, .. } => operands.iter().any(Expr::requires_ans),
+            Expr::Piecewise { cases, default } => {
+                cases
+                    .iter()
+                    .any(|(condition, value)| condition.requires_ans() || value.requires_ans())
+                    || default.as_deref().is_some_and(Expr::requires_ans)
+            }
+            Expr::List(values) | Expr::Reduce { values, .. } => {
+                values.iter().any(Expr::requires_ans)
+            }
+            Expr::Range { start, end, step } => {
+                start.requires_ans() || end.requires_ans() || step.requires_ans()
+            }
+            Expr::ListIndex { list, index } => list.requires_ans() || index.requires_ans(),
+            Expr::AdvancedCall { arguments, .. }
+            | Expr::Distribution {
+                parameters: arguments,
+                ..
+            } => arguments.iter().any(Expr::requires_ans),
+            Expr::Number(_) | Expr::X | Expr::Y => false,
         }
     }
 
@@ -469,9 +875,9 @@ impl Expr {
                 op: *op,
                 value: Box::new(value.substitute_parameter(parameter, argument)),
             },
-            Expr::Factorial(value) => Expr::Factorial(Box::new(
-                value.substitute_parameter(parameter, argument),
-            )),
+            Expr::Factorial(value) => {
+                Expr::Factorial(Box::new(value.substitute_parameter(parameter, argument)))
+            }
             Expr::Binomial { n, k } => Expr::Binomial {
                 n: Box::new(n.substitute_parameter(parameter, argument)),
                 k: Box::new(k.substitute_parameter(parameter, argument)),
@@ -542,6 +948,48 @@ impl Expr {
                     .as_ref()
                     .map(|value| Box::new(value.substitute_parameter(parameter, argument))),
             },
+            Expr::List(values) => Expr::List(
+                values
+                    .iter()
+                    .map(|value| value.substitute_parameter(parameter, argument))
+                    .collect(),
+            ),
+            Expr::Range { start, end, step } => Expr::Range {
+                start: Box::new(start.substitute_parameter(parameter, argument)),
+                end: Box::new(end.substitute_parameter(parameter, argument)),
+                step: Box::new(step.substitute_parameter(parameter, argument)),
+            },
+            Expr::ListIndex { list, index } => Expr::ListIndex {
+                list: Box::new(list.substitute_parameter(parameter, argument)),
+                index: Box::new(index.substitute_parameter(parameter, argument)),
+            },
+            Expr::Reduce { op, values } => Expr::Reduce {
+                op: *op,
+                values: values
+                    .iter()
+                    .map(|value| value.substitute_parameter(parameter, argument))
+                    .collect(),
+            },
+            Expr::AdvancedCall { name, arguments } => Expr::AdvancedCall {
+                name: name.clone(),
+                arguments: arguments
+                    .iter()
+                    .map(|value| value.substitute_parameter(parameter, argument))
+                    .collect(),
+            },
+            Expr::Distribution { kind, parameters } => Expr::Distribution {
+                kind: *kind,
+                parameters: parameters
+                    .iter()
+                    .map(|value| value.substitute_parameter(parameter, argument))
+                    .collect(),
+            },
+            Expr::Degrees(value) => {
+                Expr::Degrees(Box::new(value.substitute_parameter(parameter, argument)))
+            }
+            Expr::Percent(value) => {
+                Expr::Percent(Box::new(value.substitute_parameter(parameter, argument)))
+            }
             _ => self.clone(),
         }
     }
@@ -582,9 +1030,11 @@ impl Expr {
                 op: *op,
                 value: Box::new(value.expand_user_functions(definitions, stack, depth + 1)?),
             }),
-            Expr::Factorial(value) => Ok(Expr::Factorial(Box::new(
-                value.expand_user_functions(definitions, stack, depth + 1)?,
-            ))),
+            Expr::Factorial(value) => Ok(Expr::Factorial(Box::new(value.expand_user_functions(
+                definitions,
+                stack,
+                depth + 1,
+            )?))),
             Expr::Binomial { n, k } => Ok(Expr::Binomial {
                 n: Box::new(n.expand_user_functions(definitions, stack, depth + 1)?),
                 k: Box::new(k.expand_user_functions(definitions, stack, depth + 1)?),
@@ -642,6 +1092,52 @@ impl Expr {
                     .transpose()?
                     .map(Box::new),
             }),
+            Expr::List(values) => Ok(Expr::List(
+                values
+                    .iter()
+                    .map(|value| value.expand_user_functions(definitions, stack, depth + 1))
+                    .collect::<Result<_, _>>()?,
+            )),
+            Expr::Range { start, end, step } => Ok(Expr::Range {
+                start: Box::new(start.expand_user_functions(definitions, stack, depth + 1)?),
+                end: Box::new(end.expand_user_functions(definitions, stack, depth + 1)?),
+                step: Box::new(step.expand_user_functions(definitions, stack, depth + 1)?),
+            }),
+            Expr::ListIndex { list, index } => Ok(Expr::ListIndex {
+                list: Box::new(list.expand_user_functions(definitions, stack, depth + 1)?),
+                index: Box::new(index.expand_user_functions(definitions, stack, depth + 1)?),
+            }),
+            Expr::Reduce { op, values } => Ok(Expr::Reduce {
+                op: *op,
+                values: values
+                    .iter()
+                    .map(|value| value.expand_user_functions(definitions, stack, depth + 1))
+                    .collect::<Result<_, _>>()?,
+            }),
+            Expr::AdvancedCall { name, arguments } => Ok(Expr::AdvancedCall {
+                name: name.clone(),
+                arguments: arguments
+                    .iter()
+                    .map(|value| value.expand_user_functions(definitions, stack, depth + 1))
+                    .collect::<Result<_, _>>()?,
+            }),
+            Expr::Distribution { kind, parameters } => Ok(Expr::Distribution {
+                kind: *kind,
+                parameters: parameters
+                    .iter()
+                    .map(|value| value.expand_user_functions(definitions, stack, depth + 1))
+                    .collect::<Result<_, _>>()?,
+            }),
+            Expr::Degrees(value) => Ok(Expr::Degrees(Box::new(value.expand_user_functions(
+                definitions,
+                stack,
+                depth + 1,
+            )?))),
+            Expr::Percent(value) => Ok(Expr::Percent(Box::new(value.expand_user_functions(
+                definitions,
+                stack,
+                depth + 1,
+            )?))),
             _ => Ok(self.clone()),
         }
     }
@@ -653,8 +1149,38 @@ impl Expr {
             Expr::Y => (false, true),
             Expr::Unary { value, .. }
             | Expr::Function { value, .. }
-            | Expr::Factorial(value) => value.variable_usage(),
-            Expr::Binomial { n, k } | Expr::MinMax { left: n, right: k, .. } => {
+            | Expr::Factorial(value)
+            | Expr::Degrees(value)
+            | Expr::Percent(value) => value.variable_usage(),
+            Expr::List(values) | Expr::Reduce { values, .. } => {
+                values.iter().fold((false, false), |usage, value| {
+                    let current = value.variable_usage();
+                    (usage.0 || current.0, usage.1 || current.1)
+                })
+            }
+            Expr::Range { start, end, step } => {
+                let start = start.variable_usage();
+                let end = end.variable_usage();
+                let step = step.variable_usage();
+                (start.0 || end.0 || step.0, start.1 || end.1 || step.1)
+            }
+            Expr::ListIndex { list, index } => {
+                let list = list.variable_usage();
+                let index = index.variable_usage();
+                (list.0 || index.0, list.1 || index.1)
+            }
+            Expr::AdvancedCall { arguments, .. }
+            | Expr::Distribution {
+                parameters: arguments,
+                ..
+            } => arguments.iter().fold((false, false), |usage, value| {
+                let current = value.variable_usage();
+                (usage.0 || current.0, usage.1 || current.1)
+            }),
+            Expr::Binomial { n, k }
+            | Expr::MinMax {
+                left: n, right: k, ..
+            } => {
                 let left = n.variable_usage();
                 let right = k.variable_usage();
                 (left.0 || right.0, left.1 || right.1)
@@ -668,10 +1194,7 @@ impl Expr {
                 let start = start.variable_usage();
                 let end = end.variable_usage();
                 let body = body.variable_usage();
-                (
-                    start.0 || end.0 || body.0,
-                    start.1 || end.1 || body.1,
-                )
+                (start.0 || end.0 || body.0, start.1 || end.1 || body.1)
             }
             Expr::UserFunctionCall { argument, .. } => argument.variable_usage(),
             Expr::ComparisonChain { operands, .. } => {
@@ -713,8 +1236,33 @@ impl Expr {
             }
             Expr::Unary { value, .. }
             | Expr::Function { value, .. }
-            | Expr::Factorial(value) => {
+            | Expr::Factorial(value)
+            | Expr::Degrees(value)
+            | Expr::Percent(value) => {
                 value.referenced_variables(variables);
+            }
+            Expr::List(values) | Expr::Reduce { values, .. } => {
+                for value in values {
+                    value.referenced_variables(variables);
+                }
+            }
+            Expr::Range { start, end, step } => {
+                start.referenced_variables(variables);
+                end.referenced_variables(variables);
+                step.referenced_variables(variables);
+            }
+            Expr::ListIndex { list, index } => {
+                list.referenced_variables(variables);
+                index.referenced_variables(variables);
+            }
+            Expr::AdvancedCall { arguments, .. }
+            | Expr::Distribution {
+                parameters: arguments,
+                ..
+            } => {
+                for argument in arguments {
+                    argument.referenced_variables(variables);
+                }
             }
             Expr::Binomial { n, k } => {
                 n.referenced_variables(variables);
@@ -788,6 +1336,16 @@ fn lex_with_mode(source: &str, split_variables: bool) -> Result<Vec<Token>, Pars
         let current = bytes[index];
         if current.is_ascii_whitespace() {
             index += 1;
+            continue;
+        }
+
+        if current == b'{'
+            && tokens.last() == Some(&Token::Caret)
+            && source[index..].starts_with("{\\circ}")
+        {
+            tokens.pop();
+            tokens.push(Token::Degree);
+            index += "{\\circ}".len();
             continue;
         }
 
@@ -886,6 +1444,14 @@ fn lex_with_mode(source: &str, split_variables: bool) -> Result<Vec<Token>, Pars
                 tokens.push(Token::Ident("log2".to_string()));
                 continue;
             }
+            if command == "circ" {
+                if tokens.last() != Some(&Token::Caret) {
+                    return Err(ParseError::Invalid);
+                }
+                tokens.pop();
+                tokens.push(Token::Degree);
+                continue;
+            }
             match command {
                 "left" => {
                     if bytes.get(index) == Some(&b'|') {
@@ -932,6 +1498,12 @@ fn lex_with_mode(source: &str, split_variables: bool) -> Result<Vec<Token>, Pars
             }
             if &source[start..index] == "log" {
                 extend_log_base(bytes, &mut index);
+            }
+            if &source[start..index] == "r"
+                && bytes.get(index) == Some(&b'2')
+                && bytes.get(index + 1) == Some(&b'(')
+            {
+                index += 1;
             }
             let source_identifier = &source[start..index];
             let normalized_log = match source_identifier {
@@ -1025,13 +1597,16 @@ fn lex_with_mode(source: &str, split_variables: bool) -> Result<Vec<Token>, Pars
             }
             b'<' => Token::Less,
             b'>' => Token::Greater,
-            b'(' | b'[' => Token::Open,
-            b')' | b']' => Token::Close,
+            b'(' => Token::Open,
+            b')' => Token::Close,
+            b'[' => Token::OpenBracket,
+            b']' => Token::CloseBracket,
             b'{' => Token::OpenBrace,
             b'}' => Token::CloseBrace,
             b':' => Token::Colon,
             b',' => Token::Comma,
             b'.' => Token::Dot,
+            b'%' => Token::Percent,
             b'_' => Token::Underscore,
             b'!' => Token::Factorial,
             _ => return Err(ParseError::Invalid),
@@ -1065,6 +1640,7 @@ fn push_mathlive_identifier(tokens: &mut Vec<Token>, identifier: &str) {
     if identifier.contains('_')
         || identifier == "x"
         || identifier == "y"
+        || identifier == "Ans"
         || matches!(identifier, "pi" | "tau" | "e")
         || Function::from_name(identifier).is_some()
     {
@@ -1165,6 +1741,54 @@ impl Parser {
                 left = Expr::Factorial(Box::new(left));
                 continue;
             }
+            if self.tokens.get(self.index) == Some(&Token::OpenBracket) {
+                self.index += 1;
+                let index = self.parse_expression(0, depth + 1)?;
+                if self.tokens.get(self.index) != Some(&Token::CloseBracket) {
+                    return Err(ParseError::Invalid);
+                }
+                self.index += 1;
+                left = Expr::ListIndex {
+                    list: Box::new(left),
+                    index: Box::new(index),
+                };
+                continue;
+            }
+            if self.tokens.get(self.index) == Some(&Token::Dot) {
+                self.index += 1;
+                let Some(Token::Ident(method)) = self.tokens.get(self.index).cloned() else {
+                    return Err(ParseError::Invalid);
+                };
+                self.index += 1;
+                let reducer = match method.as_str() {
+                    "sum" => Reducer::Sum,
+                    "product" => Reducer::Product,
+                    "mean" => Reducer::Mean,
+                    "median" => Reducer::Median,
+                    "stdev" | "stddev" => Reducer::PopulationStdDev,
+                    "count" => Reducer::Count,
+                    "min" => Reducer::Minimum,
+                    "max" => Reducer::Maximum,
+                    _ => return Err(ParseError::Invalid),
+                };
+                self.expect_open()?;
+                self.expect_close()?;
+                left = Expr::Reduce {
+                    op: reducer,
+                    values: vec![left],
+                };
+                continue;
+            }
+            if self.tokens.get(self.index) == Some(&Token::Percent) {
+                self.index += 1;
+                left = Expr::Percent(Box::new(left));
+                continue;
+            }
+            if self.tokens.get(self.index) == Some(&Token::Degree) {
+                self.index += 1;
+                left = Expr::Degrees(Box::new(left));
+                continue;
+            }
             let (left_binding_power, right_binding_power, operation, comparison, implicit) =
                 match self.tokens.get(self.index) {
                     Some(Token::Plus) => (1, 2, Some(BinaryOp::Add), None, false),
@@ -1253,6 +1877,7 @@ impl Parser {
                 self.expect_close()?;
                 Ok(expression)
             }
+            Token::OpenBracket => self.parse_list(depth + 1),
             Token::AbsOpen => {
                 let value = self.parse_expression(0, depth + 1)?;
                 if self.tokens.get(self.index) != Some(&Token::AbsClose) {
@@ -1280,6 +1905,53 @@ impl Parser {
             end: Box::new(end),
             body: Box::new(body),
         })
+    }
+
+    fn parse_list(&mut self, depth: usize) -> Result<Expr, ParseError> {
+        let mut values = Vec::new();
+        if self.tokens.get(self.index) == Some(&Token::CloseBracket) {
+            self.index += 1;
+            return Ok(Expr::List(values));
+        }
+        loop {
+            if values.len() == MAX_LIST_ITEMS {
+                return Err(ParseError::Invalid);
+            }
+            values.push(self.parse_expression(0, depth + 1)?);
+            match self.tokens.get(self.index) {
+                Some(Token::Comma) => self.index += 1,
+                Some(Token::CloseBracket) => {
+                    self.index += 1;
+                    break;
+                }
+                _ => return Err(ParseError::Invalid),
+            }
+        }
+        Ok(Expr::List(values))
+    }
+
+    fn parse_call_arguments(&mut self, depth: usize) -> Result<Vec<Expr>, ParseError> {
+        self.expect_open()?;
+        let mut arguments = Vec::new();
+        if self.tokens.get(self.index) == Some(&Token::Close) {
+            self.index += 1;
+            return Ok(arguments);
+        }
+        loop {
+            if arguments.len() == 16 {
+                return Err(ParseError::Invalid);
+            }
+            arguments.push(self.parse_expression(0, depth + 1)?);
+            match self.tokens.get(self.index) {
+                Some(Token::Comma) => self.index += 1,
+                Some(Token::Close) => {
+                    self.index += 1;
+                    break;
+                }
+                _ => return Err(ParseError::Invalid),
+            }
+        }
+        Ok(arguments)
     }
 
     fn parse_integral(&mut self, depth: usize) -> Result<Expr, ParseError> {
@@ -1322,10 +1994,7 @@ impl Parser {
         })
     }
 
-    fn parse_aggregate_bounds(
-        &mut self,
-        depth: usize,
-    ) -> Result<(String, Expr, Expr), ParseError> {
+    fn parse_aggregate_bounds(&mut self, depth: usize) -> Result<(String, Expr, Expr), ParseError> {
         if self.tokens.get(self.index) != Some(&Token::Underscore) {
             return Err(ParseError::Invalid);
         }
@@ -1460,6 +2129,80 @@ impl Parser {
                     right: Box::new(right),
                 })
             }
+            "range" => {
+                let arguments = self.parse_call_arguments(depth + 1)?;
+                if !(2..=3).contains(&arguments.len()) {
+                    return Err(ParseError::Invalid);
+                }
+                let mut arguments = arguments.into_iter();
+                let start = arguments.next().ok_or(ParseError::Invalid)?;
+                let end = arguments.next().ok_or(ParseError::Invalid)?;
+                let step = arguments.next().unwrap_or(Expr::Number(1.0));
+                Ok(Expr::Range {
+                    start: Box::new(start),
+                    end: Box::new(end),
+                    step: Box::new(step),
+                })
+            }
+            "nth" => {
+                let arguments = self.parse_call_arguments(depth + 1)?;
+                if arguments.len() != 2 {
+                    return Err(ParseError::Invalid);
+                }
+                let mut arguments = arguments.into_iter();
+                Ok(Expr::ListIndex {
+                    list: Box::new(arguments.next().ok_or(ParseError::Invalid)?),
+                    index: Box::new(arguments.next().ok_or(ParseError::Invalid)?),
+                })
+            }
+            "sum" | "product" | "mean" | "median" | "stdev" | "stddev" | "count" => {
+                let values = self.parse_call_arguments(depth + 1)?;
+                if values.is_empty() {
+                    return Err(ParseError::Invalid);
+                }
+                let op = match name {
+                    "sum" => Reducer::Sum,
+                    "product" => Reducer::Product,
+                    "mean" => Reducer::Mean,
+                    "median" => Reducer::Median,
+                    "stdev" | "stddev" => Reducer::PopulationStdDev,
+                    "count" => Reducer::Count,
+                    _ => return Err(ParseError::Invalid),
+                };
+                Ok(Expr::Reduce { op, values })
+            }
+            "normalpdf" | "normalcdf" | "binomialpdf" | "binomialcdf" | "uniformpdf"
+            | "uniformcdf" => {
+                let parameters = self.parse_call_arguments(depth + 1)?;
+                let kind = match name {
+                    "normalpdf" => Distribution::Normal,
+                    "normalcdf" => Distribution::NormalCdf,
+                    "binomialpdf" => Distribution::Binomial,
+                    "binomialcdf" => Distribution::BinomialCdf,
+                    "uniformpdf" => Distribution::Uniform,
+                    "uniformcdf" => Distribution::UniformCdf,
+                    _ => return Err(ParseError::Invalid),
+                };
+                if parameters.len() != 3 {
+                    return Err(ParseError::Invalid);
+                }
+                Ok(Expr::Distribution { kind, parameters })
+            }
+            "percentof" | "slope" | "intercept" | "r2" | "random" | "normalrandom" => {
+                let arguments = self.parse_call_arguments(depth + 1)?;
+                let valid = match name {
+                    "percentof" | "slope" | "intercept" | "r2" => arguments.len() == 2,
+                    "random" | "normalrandom" => arguments.len() == 1,
+                    _ => false,
+                };
+                if !valid {
+                    return Err(ParseError::Invalid);
+                }
+                Ok(Expr::AdvancedCall {
+                    name: name.to_string(),
+                    arguments,
+                })
+            }
             _ => match Function::from_name(name) {
                 Some(function) => {
                     let exponent = if self.tokens.get(self.index) == Some(&Token::Caret) {
@@ -1569,7 +2312,7 @@ fn extend_log_base(bytes: &[u8], index: &mut usize) {
 fn starts_implicit_factor(token: &Token) -> bool {
     matches!(
         token,
-        Token::Number(_) | Token::Ident(_) | Token::Open | Token::OpenBrace
+        Token::Number(_) | Token::Ident(_) | Token::Open | Token::OpenBrace | Token::OpenBracket
     )
 }
 
@@ -2050,12 +2793,15 @@ pub unsafe extern "C" fn analyze_expression(
             Some((expression, independent_variable)) => {
                 let mut variables = HashSet::new();
                 expression.referenced_variables(&mut variables);
+                let uses_ans = expression.requires_ans();
+                variables.remove("Ans");
                 let mut variables: Vec<_> = variables.into_iter().collect();
                 variables.sort();
                 serde_json::json!({
                     "ok": true,
                     "independentVariable": independent_variable,
                     "variables": variables,
+                    "usesAns": uses_ans,
                 })
             }
             None => serde_json::json!({ "ok": false }),
@@ -2089,7 +2835,9 @@ pub unsafe extern "C" fn analyze_3d_expression(
                 compile_surface(source).ok().map(|expression| {
                     let mut variables = HashSet::new();
                     expression.referenced_variables(&mut variables);
-                    (expression, "surface", None, variables)
+                    let uses_ans = expression.requires_ans();
+                    variables.remove("Ans");
+                    (expression, "surface", None, variables, uses_ans)
                 })
             } else {
                 compile_mathlive_curve(source)
@@ -2097,12 +2845,14 @@ pub unsafe extern "C" fn analyze_3d_expression(
                     .map(|(expression, variable)| {
                         let mut variables = HashSet::new();
                         expression.referenced_variables(&mut variables);
-                        (expression, "curve", Some(variable), variables)
+                        let uses_ans = expression.requires_ans();
+                        variables.remove("Ans");
+                        (expression, "curve", Some(variable), variables, uses_ans)
                     })
             }
         });
         match analysis {
-            Some((_, kind, independent_variable, variables)) => {
+            Some((_, kind, independent_variable, variables, uses_ans)) => {
                 let mut variables: Vec<_> = variables.into_iter().collect();
                 variables.sort();
                 serde_json::json!({
@@ -2110,6 +2860,7 @@ pub unsafe extern "C" fn analyze_3d_expression(
                     "kind": kind,
                     "independentVariable": independent_variable,
                     "variables": variables,
+                    "usesAns": uses_ans,
                 })
             }
             None => serde_json::json!({ "ok": false }),
@@ -2226,6 +2977,8 @@ pub unsafe extern "C" fn sample(
     y_log_scale: u32,
     output_pointer: *mut f64,
     sample_count: usize,
+    ans_pointer: *const f64,
+    ans_length: usize,
 ) -> i32 {
     if expression_pointer.is_null()
         || variables_pointer.is_null()
@@ -2235,6 +2988,7 @@ pub unsafe extern "C" fn sample(
         || variables_length == 0
         || variables_length > 16_384
         || !(2..=MAX_SAMPLES).contains(&sample_count)
+        || (ans_length != 0 && (ans_pointer.is_null() || ans_length != sample_count))
     {
         return 2;
     }
@@ -2266,12 +3020,18 @@ pub unsafe extern "C" fn sample(
     };
     let mut referenced_variables = HashSet::new();
     expression.referenced_variables(&mut referenced_variables);
+    referenced_variables.remove("Ans");
     if !referenced_variables
         .iter()
         .all(|name| variables.contains_key(name))
     {
         return 1;
     }
+    let ans_values = if ans_length == 0 {
+        None
+    } else {
+        Some(unsafe { std::slice::from_raw_parts(ans_pointer, ans_length) })
+    };
     let output = unsafe { std::slice::from_raw_parts_mut(output_pointer, sample_count) };
     let (range_min, range_max) = if independent_variable == "y" {
         (y_min, y_max)
@@ -2283,6 +3043,42 @@ pub unsafe extern "C" fn sample(
     } else {
         x_log_scale != 0
     };
+    let result = evaluate_curve_samples(
+        &expression,
+        range_min,
+        range_max,
+        log_scale,
+        &variables,
+        ans_values,
+        output,
+    );
+    result.map_or_else(
+        |code| code,
+        |_| if independent_variable == "y" { 4 } else { 0 },
+    )
+}
+
+fn evaluate_curve_samples(
+    expression: &Expr,
+    range_min: f64,
+    range_max: f64,
+    log_scale: bool,
+    variables: &HashMap<String, f64>,
+    ans_values: Option<&[f64]>,
+    output: &mut [f64],
+) -> Result<(), i32> {
+    let uses_ans = expression.requires_ans();
+    if uses_ans && ans_values.is_none() {
+        return Err(6);
+    }
+    if ans_values.is_some_and(|values| values.len() != output.len()) {
+        return Err(2);
+    }
+    if !uses_ans && ans_values.is_some() {
+        return Err(2);
+    }
+    let mut scoped_variables = variables.clone();
+    let sample_count = output.len();
     for (index, value) in output.iter_mut().enumerate() {
         let input = sample_coordinate(
             range_min,
@@ -2290,13 +3086,12 @@ pub unsafe extern "C" fn sample(
             index as f64 / (sample_count - 1) as f64,
             log_scale,
         );
-        *value = expression.evaluate_with_variables(input, &variables, false);
+        if let Some(ans_values) = ans_values {
+            scoped_variables.insert("Ans".to_string(), ans_values[index]);
+        }
+        *value = expression.evaluate_with_variables(input, &scoped_variables, false);
     }
-    if independent_variable == "y" {
-        4
-    } else {
-        0
-    }
+    Ok(())
 }
 
 fn sample_coordinate(min: f64, max: f64, progress: f64, log_scale: bool) -> f64 {
@@ -2545,5 +3340,136 @@ mod tests {
         assert!(evaluate_expression("asin(2)", 0.0).unwrap().is_nan());
         assert!(evaluate_expression("acosh(0)", 0.0).unwrap().is_nan());
         assert!(evaluate_expression("1/0", 0.0).unwrap().is_infinite());
+    }
+
+    #[test]
+    fn evaluates_bounded_lists_ranges_indices_and_reducers() {
+        close(evaluate_expression("sum([1,2,3])", 0.0).unwrap(), 6.0);
+        close(evaluate_expression("sum(range(1,5))", 0.0).unwrap(), 15.0);
+        close(evaluate_expression("sum(range(5,1,-2))", 0.0).unwrap(), 9.0);
+        close(
+            evaluate_expression("sum(range(0,0.3,0.1))", 0.0).unwrap(),
+            0.6,
+        );
+        close(evaluate_expression("[4,8,12][2]", 0.0).unwrap(), 8.0);
+        close(
+            evaluate_expression("nth(range(2,8,2),3)", 0.0).unwrap(),
+            6.0,
+        );
+        close(evaluate_expression("[1,3,7].median()", 0.0).unwrap(), 3.0);
+        close(
+            evaluate_expression("stdev([1,2,3])", 0.0).unwrap(),
+            2.0_f64.sqrt() / 3.0_f64.sqrt(),
+        );
+        close(evaluate_expression("sum([])", 0.0).unwrap(), 0.0);
+        close(evaluate_expression("count([])", 0.0).unwrap(), 0.0);
+        assert!(evaluate_expression("sum(range(1,5,0))", 0.0)
+            .unwrap()
+            .is_nan());
+        assert!(evaluate_expression("sum(range(0,4096))", 0.0)
+            .unwrap()
+            .is_nan());
+    }
+
+    #[test]
+    fn evaluates_degrees_percentages_and_seeded_random_functions() {
+        close(
+            evaluate_expression(r"\sin\left(30^{\circ}\right)", 0.0).unwrap(),
+            0.5,
+        );
+        let explicit_degrees = compile(r"\sin\left(30^{\circ}\right)").unwrap();
+        close(explicit_degrees.evaluate_with_angle_mode(0.0, true), 0.5);
+        close(evaluate_expression("50%", 0.0).unwrap(), 0.5);
+        close(evaluate_expression("percentof(20,50)", 0.0).unwrap(), 10.0);
+
+        let uniform = evaluate_expression("random(42)", 0.0).unwrap();
+        close(evaluate_expression("random(42)", 0.0).unwrap(), uniform);
+        assert!((0.0..1.0).contains(&uniform));
+        close(
+            evaluate_expression("normalrandom(42)", 0.0).unwrap(),
+            evaluate_expression("normalrandom(42)", 0.0).unwrap(),
+        );
+    }
+
+    #[test]
+    fn evaluates_regression_and_common_probability_distributions() {
+        close(
+            evaluate_expression("slope([1,2,3],[2,4,6])", 0.0).unwrap(),
+            2.0,
+        );
+        close(
+            evaluate_expression("intercept([1,2,3],[2,4,6])", 0.0).unwrap(),
+            0.0,
+        );
+        close(
+            evaluate_expression("r2([1,2,3],[2,4,6])", 0.0).unwrap(),
+            1.0,
+        );
+        close(
+            evaluate_expression("normalpdf(0,0,1)", 0.0).unwrap(),
+            1.0 / (2.0 * std::f64::consts::PI).sqrt(),
+        );
+        close(evaluate_expression("normalcdf(0,0,1)", 0.0).unwrap(), 0.5);
+        close(
+            evaluate_expression("binomialpdf(2,5,0.25)", 0.0).unwrap(),
+            0.263_671_875,
+        );
+        close(
+            evaluate_expression("binomialcdf(2,5,0.25)", 0.0).unwrap(),
+            0.896_484_375,
+        );
+        close(evaluate_expression("uniformpdf(1,0,2)", 0.0).unwrap(), 0.5);
+        close(evaluate_expression("uniformcdf(1,0,2)", 0.0).unwrap(), 0.5);
+        assert!(evaluate_expression("normalpdf(1,0,0)", 0.0)
+            .unwrap()
+            .is_nan());
+    }
+
+    #[test]
+    fn samples_ans_from_the_previous_visible_curve_without_making_it_a_slider() {
+        let (expression, axis) = super::compile_mathlive_curve("y=Ans+x").unwrap();
+        assert_eq!(axis, "x");
+        assert!(expression.requires_ans());
+        let mut variables = HashSet::new();
+        expression.referenced_variables(&mut variables);
+        assert_eq!(variables, HashSet::from(["Ans".to_string()]));
+
+        let mut output = [0.0; 3];
+        super::evaluate_curve_samples(
+            &expression,
+            -1.0,
+            1.0,
+            false,
+            &HashMap::new(),
+            Some(&[3.0, 4.0, 5.0]),
+            &mut output,
+        )
+        .unwrap();
+        assert_eq!(output, [2.0, 4.0, 6.0]);
+
+        assert_eq!(
+            super::evaluate_curve_samples(
+                &expression,
+                -1.0,
+                1.0,
+                false,
+                &HashMap::new(),
+                None,
+                &mut output,
+            ),
+            Err(6)
+        );
+        assert_eq!(
+            super::evaluate_curve_samples(
+                &expression,
+                -1.0,
+                1.0,
+                false,
+                &HashMap::new(),
+                Some(&[1.0]),
+                &mut output,
+            ),
+            Err(2)
+        );
     }
 }

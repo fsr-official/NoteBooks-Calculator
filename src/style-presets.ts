@@ -1,6 +1,6 @@
 import type { FigureTheme, FigureTickDirection } from "./figure";
 
-const STORAGE_KEY = "graphing-calculator.figure-styles.v1";
+const STORAGE_KEY = "graphing-calculator.figure-styles.v2";
 const MAX_SAVED_STYLES = 12;
 const MAX_STYLE_NAME = 48;
 
@@ -12,6 +12,29 @@ export type FigureStylePreset = {
   showFrame: boolean;
   tickDirection: FigureTickDirection;
   showLegend: boolean;
+  xAxis?: {
+    tickPositions?: number[];
+    tickFormatter?: "auto" | "scientific" | "fixed";
+    tickPrecision?: number;
+    minorTicks?: boolean;
+    minorTickCount?: number;
+  };
+  yAxis?: {
+    tickPositions?: number[];
+    tickFormatter?: "auto" | "scientific" | "fixed";
+    tickPrecision?: number;
+    minorTicks?: boolean;
+    minorTickCount?: number;
+  };
+  spines?: Array<{
+    side: "top" | "bottom" | "left" | "right";
+    visible: boolean;
+  }>;
+  colorbar?: {
+    normalization?: "linear" | "log" | "symlog" | "power";
+    gamma?: number;
+    extend?: "neither" | "both" | "min" | "max";
+  };
 };
 
 type StyleStorage = Pick<Storage, "getItem" | "setItem">;

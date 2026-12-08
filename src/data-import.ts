@@ -3,8 +3,14 @@ export type ImportedColumn = {
   values: Array<number | null>;
 };
 
+export type ImportedCategoryColumn = {
+  name: string;
+  values: string[];
+};
+
 export type ImportedTable = {
   columns: ImportedColumn[];
+  categoryColumns?: ImportedCategoryColumn[];
   ignoredColumns?: string[];
   rowCount: number;
   sourceName: string;
@@ -107,6 +113,7 @@ export function parseCsv(source: string, sourceName = "data.csv"): ImportedTable
   }
 
   const columns: ImportedColumn[] = [];
+  const categoryColumns: ImportedCategoryColumn[] = [];
   const ignoredColumns: string[] = [];
   for (const [index, rawValues] of rawColumns.entries()) {
     const values: Array<number | null> = [];
@@ -119,17 +126,22 @@ export function parseCsv(source: string, sourceName = "data.csv"): ImportedTable
       const value = Number(cell);
       if (!Number.isFinite(value)) {
         numeric = false;
-        ignoredColumns.push(headers[index]);
-        break;
+      } else {
+        values.push(value);
       }
-      values.push(value);
     }
-    if (numeric) columns.push({ name: headers[index], values });
+    if (numeric) {
+      columns.push({ name: headers[index], values });
+    } else {
+      ignoredColumns.push(headers[index]);
+      categoryColumns.push({ name: headers[index], values: rawValues });
+    }
   }
   if (columns.length === 0) throw new Error("CSV must contain at least one numeric column.");
 
   return {
     columns,
+    ...(categoryColumns.length > 0 ? { categoryColumns } : {}),
     ...(ignoredColumns.length > 0 ? { ignoredColumns } : {}),
     rowCount: rows.length - 1,
     sourceName,
