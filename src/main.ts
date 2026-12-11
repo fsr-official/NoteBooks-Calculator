@@ -8,7 +8,7 @@ import type {
 } from "./engine";
 import type { AxisScale } from "./viewport";
 import type { SeriesPoint } from "./series";
-import type { FigureStyle } from "./figure";
+import type { FigureStyle, FigureTheme } from "./figure";
 import {
   IMPORT_LIMITS,
   parseCsv,
@@ -73,6 +73,7 @@ import {
   convertDslDocumentToExpressions,
   convertExpressionsToDsl,
 } from "./mode-conversion";
+import { announceGraphChange, serveEmbedWindow, type EmbedWindowHandlers } from "./embed-window";
 
 type MathField = HTMLElement & {
   value: string;
@@ -151,6 +152,9 @@ app.innerHTML = `
         <span>Graphing Calculator</span>
       </a>
       <div class="topbar-actions">
+        <button class="sidebar-toggle" type="button" aria-label="Expand mode sidebar" aria-expanded="false" aria-controls="mode-sidebar" title="Toggle sidebar (Ctrl+B)">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 4h12M4 10h12M4 16h12"/></svg>
+        </button>
         <button
           class="appearance-toggle"
           type="button"
@@ -184,6 +188,33 @@ app.innerHTML = `
       <button type="button" data-mobile-view="expressions" aria-pressed="false">Expressions</button>
     </nav>
     <div class="workspace">
+      <aside id="mode-sidebar" class="sidebar collapsed" aria-label="Calculator modes">
+        <nav class="sidebar-nav" aria-label="Mode selection">
+          <button type="button" data-calculator-mode="graph-2d" aria-pressed="true" title="Graph 2D (Ctrl+1)">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 17v-2.5l4-4 3 3 4-5V17H3Z"/></svg><span>Graph 2D</span><kbd>Ctrl+1</kbd>
+          </button>
+          <button type="button" data-calculator-mode="graph-3d" aria-pressed="false" title="Graph 3D (Ctrl+2)">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2 3 6v8l7 4 7-4V6l-7-4Zm0 2.5L15 6.8v7.7L10 17.5 5 14.5V6.8L10 4.5Z"/></svg><span>Graph 3D</span><kbd>Ctrl+2</kbd>
+          </button>
+          <button type="button" data-calculator-mode="scientific" aria-pressed="false" title="Scientific Calculator (Ctrl+3)">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="4" y="2" width="12" height="16" rx="2"/><path d="M7 5h6M7 9h1m3 0h2M7 12h1m3 0h2M7 15h1m3 0h2"/></svg><span>Scientific</span><kbd>Ctrl+3</kbd>
+          </button>
+          <button type="button" data-calculator-mode="data" aria-pressed="false" title="Data Import (Ctrl+4)">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V8l-4-4Zm0 14H6V4h5v4h4v8ZM8 12h4m-4 2h4"/></svg><span>Data</span><kbd>Ctrl+4</kbd>
+          </button>
+          <button type="button" data-calculator-mode="dsl" aria-pressed="false" title="DSL Editor (Ctrl+5)">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m6 5-4 5 4 5m8-10 4 5-4 5m-2-12-4 14"/></svg><span>DSL Editor</span><kbd>Ctrl+5</kbd>
+          </button>
+          <button type="button" data-calculator-mode="figure" aria-pressed="false" title="Figure Settings (Ctrl+6)">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 3h14v14H3V3Zm0 5h14M8 8v9"/></svg><span>Figure Settings</span><kbd>Ctrl+6</kbd>
+          </button>
+        </nav>
+        <div class="sidebar-footer">
+          <button id="sidebar-collapse" type="button" aria-label="Expand mode sidebar" title="Expand sidebar (Ctrl+B)">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m12 4-4 6 4 6M8 10h8"/></svg>
+          </button>
+        </div>
+      </aside>
       <aside class="expressions" aria-label="Expressions">
         <div class="panel-heading">
           <h1>Expressions</h1>
@@ -714,6 +745,20 @@ app.innerHTML = `
           </p>
         </div>
       </section>
+      <section id="scientific-panel" class="mode-panel" aria-label="Scientific calculator" hidden>
+        <div class="scientific-display-wrap">
+          <div id="scientific-error" class="scientific-error" role="alert"></div>
+          <output id="scientific-display" class="scientific-display" aria-label="Calculator display" tabindex="0">0</output>
+        </div>
+        <nav id="scientific-mode-btns" class="scientific-mode-btns" aria-label="Calculator keypad">
+          <button type="button" data-mode="standard" aria-pressed="true">Standard</button>
+          <button type="button" data-mode="functions" aria-pressed="false">Functions</button>
+          <button type="button" data-mode="constants" aria-pressed="false">Constants</button>
+          <button type="button" data-mode="history" aria-pressed="false">History</button>
+        </nav>
+        <div id="scientific-keypad" class="scientific-keypad" aria-label="Calculator keypad"></div>
+        <div id="scientific-history" class="scientific-history" hidden></div>
+      </section>
     </div>
     <dialog class="animation-dialog" aria-labelledby="animation-title">
       <form class="animation-form">
@@ -749,8 +794,15 @@ app.innerHTML = `
 const expressionTable = requiredElement<HTMLElement>(app, ".expression-table-wrap");
 const expressionList = requiredElement<HTMLTableSectionElement>(app, ".expression-list");
 const workspace = requiredElement<HTMLElement>(app, ".workspace");
+const calculatorRoot = requiredElement<HTMLElement>(app, ".calculator");
+const mobileViewTabs = requiredElement<HTMLElement>(app, ".mobile-view-tabs");
 const expressionsPanel = requiredElement<HTMLElement>(app, ".expressions");
 const graphPanel = requiredElement<HTMLElement>(app, ".graph-panel");
+const scientificPanel = requiredElement<HTMLElement>(app, "#scientific-panel");
+const modeSidebar = requiredElement<HTMLElement>(app, "#mode-sidebar");
+const modeButtons = Array.from(app.querySelectorAll<HTMLButtonElement>("[data-calculator-mode]"));
+const sidebarToggle = requiredElement<HTMLButtonElement>(app, ".sidebar-toggle");
+const sidebarCollapse = requiredElement<HTMLButtonElement>(app, "#sidebar-collapse");
 const sidebarResizer = requiredElement<HTMLElement>(app, ".sidebar-resizer");
 const canvas = requiredElement<HTMLCanvasElement>(app, ".plot-canvas");
 const threeContainer = requiredElement<HTMLElement>(app, ".plot-3d");
@@ -920,6 +972,9 @@ const mobileViewButtons = Array.from(
 );
 const mobileViewport = window.matchMedia("(max-width: 760px)");
 let mobileView: "graph" | "expressions" = "graph";
+type CalculatorMode = "graph-2d" | "graph-3d" | "scientific" | "data" | "dsl" | "figure";
+let activeCalculatorMode: CalculatorMode = "graph-2d";
+let setScientificActive: ((active: boolean) => void) | undefined;
 const appearanceMedia = window.matchMedia("(prefers-color-scheme: dark)");
 let appearancePreference: InterfaceThemePreference = "system";
 let activeAppearance: InterfaceTheme = appearanceMedia.matches ? "dark" : "light";
@@ -1140,6 +1195,42 @@ function renderDslFeedback(diagnostics: DslDiagnostic[]): void {
   }
 }
 
+/**
+ * Host-facing graph change notifications. The standalone app publishes the
+ * current graph specification so a parent page can mirror or persist edits.
+ */
+const graphChangeListeners = new Set<(spec: GraphSpec) => void>();
+let graphChangeTimer: number | undefined;
+let lastGraphChangeSignature = "";
+
+function announceGraphChangeNow(): void {
+  let spec: GraphSpec;
+  try {
+    spec = currentGraphSpec();
+  } catch {
+    return;
+  }
+  const signature = JSON.stringify(spec);
+  if (signature === lastGraphChangeSignature) return;
+  lastGraphChangeSignature = signature;
+  announceGraphChange(spec);
+  for (const listener of [...graphChangeListeners]) {
+    try {
+      listener(spec);
+    } catch {
+      // A failing listener must not stop the remaining listeners.
+    }
+  }
+}
+
+function scheduleGraphChange(): void {
+  if (graphChangeTimer !== undefined) return;
+  graphChangeTimer = window.setTimeout(() => {
+    graphChangeTimer = undefined;
+    announceGraphChangeNow();
+  }, 120);
+}
+
 const plot = new Plot(
   canvas,
   threeContainer,
@@ -1170,6 +1261,7 @@ const plot = new Plot(
     renderDslContent(graph);
   },
   (variables) => renderExpressionSliders(variables),
+  () => scheduleGraphChange(),
 );
 updateGraphAppearance = (dark) => plot.setInterfaceTheme(dark);
 plot.setInterfaceTheme(activeAppearance === "dark");
@@ -1919,6 +2011,7 @@ function updatePlot(): boolean {
     plot.setExpressions(expressionInputs());
     status.textContent = "";
     status.classList.remove("status-error");
+    scheduleGraphChange();
     return true;
   } catch (error) {
     status.textContent = error instanceof Error
@@ -2943,8 +3036,14 @@ removeImportedDataButton.addEventListener("click", () => {
 
 function updateMobileView(): void {
   const isMobile = mobileViewport.matches;
-  expressionsPanel.hidden = isMobile && mobileView === "graph";
-  graphPanel.hidden = isMobile && mobileView === "expressions";
+  const scientific = activeCalculatorMode === "scientific";
+  scientificPanel.hidden = !scientific;
+  sidebarResizer.hidden = scientific;
+  expressionsPanel.hidden = scientific || (isMobile && mobileView === "graph");
+  graphPanel.hidden = scientific || (isMobile && mobileView === "expressions");
+  workspace.classList.toggle("scientific-active", scientific);
+  calculatorRoot.classList.toggle("scientific-active", scientific);
+  mobileViewTabs.hidden = scientific;
   for (const button of mobileViewButtons) {
     button.setAttribute("aria-pressed", String(button.dataset.mobileView === mobileView));
   }
@@ -4465,8 +4564,222 @@ sidebarResizer.addEventListener("keydown", (event) => {
 window.addEventListener("resize", () => resizeSidebar(sidebarWidth));
 resizeSidebar(sidebarWidth);
 
+function setSidebarExpanded(expanded: boolean): void {
+  if (mobileViewport.matches) {
+    modeSidebar.classList.toggle("open", expanded);
+    sidebarToggle.setAttribute("aria-expanded", String(expanded));
+    sidebarToggle.setAttribute("aria-label", expanded ? "Close mode sidebar" : "Open mode sidebar");
+    return;
+  }
+  modeSidebar.classList.toggle("expanded", expanded);
+  modeSidebar.classList.toggle("collapsed", !expanded);
+  workspace.classList.toggle("sidebar-expanded", expanded);
+  sidebarToggle.setAttribute("aria-expanded", String(expanded));
+  sidebarToggle.setAttribute("aria-label", expanded ? "Collapse mode sidebar" : "Expand mode sidebar");
+  sidebarCollapse.setAttribute("aria-label", expanded ? "Collapse mode sidebar" : "Expand mode sidebar");
+  sidebarCollapse.title = `${expanded ? "Collapse" : "Expand"} sidebar (Ctrl+B)`;
+}
+
+function syncModeButtons(): void {
+  for (const button of modeButtons) {
+    button.setAttribute("aria-pressed", String(button.dataset.calculatorMode === activeCalculatorMode));
+  }
+}
+
+function setCalculatorMode(mode: CalculatorMode): void {
+  activeCalculatorMode = mode;
+  setScientificActive?.(mode === "scientific");
+  syncModeButtons();
+  if (mode === "scientific") {
+    updateMobileView();
+    void import("./scientific-ui").then(({ init, setActive }) => {
+      if (!setScientificActive) {
+        init();
+        setScientificActive = setActive;
+      }
+      setScientificActive(activeCalculatorMode === "scientific");
+    }).catch((error: unknown) => {
+      status.textContent = error instanceof Error
+        ? `Scientific calculator could not load: ${error.message}`
+        : "Scientific calculator could not load.";
+      status.classList.add("status-error");
+    });
+  } else {
+    if (mode === "graph-3d") {
+      if (!dslPanel.hidden) void showDslEditor(false).catch(reportDslEditorLoadError);
+      setDimensionMode(true);
+      mobileView = "graph";
+    } else {
+      setDimensionMode(false);
+      if (mode === "dsl") {
+        mobileView = "expressions";
+        void showDslEditor(true).catch(reportDslEditorLoadError);
+      } else if (mode === "data" || mode === "figure") {
+        mobileView = mode === "data" ? "expressions" : "graph";
+        void showDslEditor(false).then(() => {
+          if (activeCalculatorMode !== mode) return;
+          if (mode === "data") {
+            importedDataPanel.hidden = false;
+            importedDataStatus.textContent = importedTable
+              ? "Choose columns and a plot type, or import another file."
+              : "Choose Import data to load a CSV or NumPy file.";
+            importDataButton.focus({ preventScroll: true });
+          } else {
+            figurePanel.hidden = false;
+            const selectedTab = figureTabButtons.find((button) => button.getAttribute("aria-selected") === "true");
+            selectedTab?.focus({ preventScroll: true });
+          }
+        }).catch(reportDslEditorLoadError);
+      } else {
+        mobileView = "graph";
+      }
+    }
+    updateMobileView();
+  }
+  if (mobileViewport.matches) setSidebarExpanded(false);
+}
+
+for (const button of modeButtons) {
+  button.addEventListener("click", () => {
+    const mode = button.dataset.calculatorMode as CalculatorMode | undefined;
+    if (mode) setCalculatorMode(mode);
+  });
+  button.addEventListener("keydown", (event) => {
+    const index = modeButtons.indexOf(button);
+    let next: number | undefined;
+    if (event.key === "ArrowDown" || event.key === "ArrowRight") next = (index + 1) % modeButtons.length;
+    if (event.key === "ArrowUp" || event.key === "ArrowLeft") next = (index - 1 + modeButtons.length) % modeButtons.length;
+    if (event.key === "Home") next = 0;
+    if (event.key === "End") next = modeButtons.length - 1;
+    if (next !== undefined) {
+      event.preventDefault();
+      modeButtons[next].focus();
+    }
+  });
+}
+sidebarToggle.addEventListener("click", () => {
+  setSidebarExpanded(mobileViewport.matches
+    ? !modeSidebar.classList.contains("open")
+    : !modeSidebar.classList.contains("expanded"));
+});
+sidebarCollapse.addEventListener("click", () => {
+  setSidebarExpanded(mobileViewport.matches ? false : !modeSidebar.classList.contains("expanded"));
+});
+document.addEventListener("keydown", (event) => {
+  if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return;
+  if (event.key.toLowerCase() === "b") {
+    event.preventDefault();
+    setSidebarExpanded(mobileViewport.matches
+      ? !modeSidebar.classList.contains("open")
+      : !modeSidebar.classList.contains("expanded"));
+    return;
+  }
+  const mode = modeButtons[Number(event.key) - 1]?.dataset.calculatorMode as CalculatorMode | undefined;
+  if (mode) {
+    event.preventDefault();
+    setCalculatorMode(mode);
+  }
+});
+mobileViewport.addEventListener("change", () => {
+  modeSidebar.classList.remove("open");
+  const expanded = modeSidebar.classList.contains("expanded");
+  sidebarToggle.setAttribute("aria-expanded", "false");
+  sidebarToggle.setAttribute("aria-label", mobileViewport.matches ? "Open mode sidebar" : "Expand mode sidebar");
+  if (!mobileViewport.matches) setSidebarExpanded(expanded);
+});
+
+/**
+ * Host-facing handlers for the postMessage protocol. A parent page can drive
+ * the standalone app the same way NoteBooks-Local drives the embedded build.
+ */
+type EmbedExpressionPayload = {
+  latex: string;
+  color?: string;
+  visible?: boolean;
+  lineWidth?: number;
+  lineStyle?: "SOLID" | "DASHED" | "DOTTED";
+};
+
+async function applyEmbedExpressions(expressions: EmbedExpressionPayload[]): Promise<void> {
+  if (!dslPanel.hidden) {
+    await showDslEditor(false, undefined, true);
+  }
+  if (!(await ensureMathLive())) {
+    throw new Error("MathLive could not load, so the expressions were not applied.");
+  }
+  resetExpressionRows();
+  for (const [index, expression] of expressions.entries()) {
+    addExpression(expression.latex, false);
+    const row = rows[rows.length - 1];
+    applyExpressionSpec({
+      latex: expression.latex,
+      color: expression.color ?? palette[index % palette.length],
+      visible: expression.visible ?? true,
+      lineWidth: expression.lineWidth ?? 2.5,
+      lineStyle: expression.lineStyle ?? "SOLID",
+      annotationText: "",
+      annotationArrow: false,
+      annotationOffset: { x: 0, y: 0 },
+      panelIndex: 0,
+      sliderValues: {},
+    }, row);
+  }
+  addExpression("", false);
+  updatePlot();
+}
+
+async function applyEmbedDsl(source: string): Promise<void> {
+  dslSource.value = source;
+  dslConversionLimitations = [];
+  await showDslEditor(true, undefined, true);
+}
+
+function applyEmbedTheme(theme: FigureTheme): void {
+  figureThemeInput.value = theme;
+  try {
+    plot.setFigureTheme(theme);
+  } catch (error) {
+    reportStyleError(error);
+  }
+  scheduleGraphChange();
+}
+
+const embedWindowHandlers: EmbedWindowHandlers = {
+  getGraphSpec: () => currentGraphSpec(),
+  applyGraphSpec: async (spec) => {
+    await applyGraphSpec(spec);
+    scheduleGraphChange();
+  },
+  setMode: (mode) => {
+    setDimensionMode(mode === "3d");
+    scheduleGraphChange();
+  },
+  setExpressions: (expressions) => applyEmbedExpressions(
+    expressions.map((expression) => ({
+      latex: expression.latex,
+      ...(expression.color ? { color: expression.color } : {}),
+      ...(expression.visible === undefined ? {} : { visible: expression.visible }),
+      ...(expression.lineWidth === undefined ? {} : { lineWidth: expression.lineWidth }),
+      ...(expression.lineStyle ? { lineStyle: expression.lineStyle } : {}),
+    })),
+  ),
+  setDsl: (source) => applyEmbedDsl(source),
+  setTheme: (theme) => applyEmbedTheme(theme),
+  setInterfaceTheme: (dark) => {
+    applyAppearance(dark ? "dark" : "light");
+    scheduleGraphChange();
+  },
+  onGraphChange: (listener) => {
+    graphChangeListeners.add(listener);
+    return () => {
+      graphChangeListeners.delete(listener);
+    };
+  },
+};
+
 addExpression("", false);
 updateFigureOptions();
+serveEmbedWindow(embedWindowHandlers);
 requestAnimationFrame(() => {
   requestAnimationFrame(() => {
     void ensureMathLive();

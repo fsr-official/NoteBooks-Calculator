@@ -2098,6 +2098,29 @@ impl Parser {
                     right: Box::new(denominator),
                 })
             }
+            "nCr" | "nPr" => {
+                self.expect_open()?;
+                let n = self.parse_expression(0, depth + 1)?;
+                if self.tokens.get(self.index) != Some(&Token::Comma) {
+                    return Err(ParseError::Invalid);
+                }
+                self.index += 1;
+                let k = self.parse_expression(0, depth + 1)?;
+                self.expect_close()?;
+                if name == "nCr" {
+                    Ok(Expr::Binomial { n: Box::new(n), k: Box::new(k) })
+                } else {
+                    Ok(Expr::Binary {
+                        op: BinaryOp::Divide,
+                        left: Box::new(Expr::Factorial(Box::new(n.clone()))),
+                        right: Box::new(Expr::Factorial(Box::new(Expr::Binary {
+                            op: BinaryOp::Subtract,
+                            left: Box::new(n),
+                            right: Box::new(k),
+                        }))),
+                    })
+                }
+            }
             "binom" => {
                 self.expect_open()?;
                 let n = self.parse_expression(0, depth + 1)?;
@@ -3389,6 +3412,15 @@ mod tests {
             evaluate_expression("normalrandom(42)", 0.0).unwrap(),
             evaluate_expression("normalrandom(42)", 0.0).unwrap(),
         );
+    }
+
+    #[test]
+    fn evaluates_scientific_combinatorics() {
+        close(evaluate_expression("5!", 0.0).unwrap(), 120.0);
+        close(evaluate_expression("nCr(5,2)", 0.0).unwrap(), 10.0);
+        close(evaluate_expression("nPr(5,2)", 0.0).unwrap(), 20.0);
+        close(evaluate_expression("nCr(6,0)", 0.0).unwrap(), 1.0);
+        assert!(evaluate_expression("nPr(2,5)", 0.0).unwrap().is_nan());
     }
 
     #[test]

@@ -7,6 +7,106 @@ const RESERVED_ID_PREFIX: &str = "auto_";
 const MAX_NATIVE_TABLE_ROWS: usize = 4_096;
 const MAX_NATIVE_SEQUENCE_POINTS: usize = 4_096;
 
+/// Loop-unrolled batch sampling for explicit functions.
+/// Processes 4 samples per iteration to reduce loop overhead.
+fn sample_explicit_batch_unrolled<F>(
+    range_min: f64,
+    range_max: f64,
+    sample_count: usize,
+    log_scale: bool,
+    mut eval_fn: F,
+) -> Vec<Option<f64>>
+where
+    F: FnMut(f64) -> Option<f64>,
+{
+    let mut results = Vec::with_capacity(sample_count);
+    if sample_count <= 4 {
+        for index in 0..sample_count {
+            let input = super::sample_coordinate(range_min, range_max, index as f64 / (sample_count - 1) as f64, log_scale);
+            results.push(eval_fn(input));
+        }
+        return results;
+    }
+
+    let step = 1.0 / (sample_count - 1) as f64;
+    let mut index = 0;
+
+    // Process 4 at a time
+    while index + 3 < sample_count {
+        let t0 = index as f64 * step;
+        let t1 = (index + 1) as f64 * step;
+        let t2 = (index + 2) as f64 * step;
+        let t3 = (index + 3) as f64 * step;
+
+        let x0 = super::sample_coordinate(range_min, range_max, t0, log_scale);
+        let x1 = super::sample_coordinate(range_min, range_max, t1, log_scale);
+        let x2 = super::sample_coordinate(range_min, range_max, t2, log_scale);
+        let x3 = super::sample_coordinate(range_min, range_max, t3, log_scale);
+
+        results.push(eval_fn(x0));
+        results.push(eval_fn(x1));
+        results.push(eval_fn(x2));
+        results.push(eval_fn(x3));
+
+        index += 4;
+    }
+
+    // Remainder
+    while index < sample_count {
+        let input = super::sample_coordinate(range_min, range_max, index as f64 * step, log_scale);
+        results.push(eval_fn(input));
+        index += 1;
+    }
+
+    results
+}
+
+/// Loop-unrolled batch sampling for parametric/polar curves.
+fn sample_curve_batch_unrolled<F>(
+    domain_min: f64,
+    domain_max: f64,
+    sample_count: usize,
+    mut eval_fn: F,
+) -> Vec<Option<NativePoint>>
+where
+    F: FnMut(f64) -> Option<NativePoint>,
+{
+    let mut results = Vec::with_capacity(sample_count);
+    if sample_count <= 4 {
+        let step = (domain_max - domain_min) / (sample_count - 1) as f64;
+        for index in 0..sample_count {
+            let parameter = domain_min + index as f64 * step;
+            results.push(eval_fn(parameter));
+        }
+        return results;
+    }
+
+    let step = (domain_max - domain_min) / (sample_count - 1) as f64;
+    let mut index = 0;
+
+    while index + 3 < sample_count {
+        let p0 = domain_min + index as f64 * step;
+        let p1 = domain_min + (index + 1) as f64 * step;
+        let p2 = domain_min + (index + 2) as f64 * step;
+        let p3 = domain_min + (index + 3) as f64 * step;
+
+        results.push(eval_fn(p0));
+        results.push(eval_fn(p1));
+        results.push(eval_fn(p2));
+        results.push(eval_fn(p3));
+
+        index += 4;
+    }
+
+    while index < sample_count {
+        let parameter = domain_min + index as f64 * step;
+        results.push(eval_fn(parameter));
+        index += 1;
+    }
+
+    results
+}
+
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Diagnostic {
@@ -6215,67 +6315,50 @@ pub fn sample_native_desmos_dsl(
             samples.push(NativeSample {
                 id: expression.id.clone(),
                 independent_variable,
-                values: (0..sample_count)
-                    .map(|index| {
-                        let input = super::sample_coordinate(
-                            range_min,
-                            range_max,
-                            index as f64 / (sample_count - 1) as f64,
-                            log_scale,
-                        );
-                        let value = ast.evaluate_with_variables(input, &variables, degree_mode);
-                        let (x, y) = if independent_variable == "y" {
-                            (value, input)
-                        } else {
-                            (input, value)
-                        };
-                        let within_domain = expression
-                            .domain_restrictions
-                            .iter()
-                            .all(|restriction| restriction.contains(x, y, &variables, degree_mode));
-                        (value.is_finite()
-                            && within_domain
-                            && (!dependent_log_scale || value > 0.0))
-                            .then_some(value)
-                    })
-                    .collect(),
+                values: sample_explicit_batch_unrolled(range_min, range_max, sample_count, log_scale, |input| {
+                    let value = ast.evaluate_with_variables(input, &variables, degree_mode);
+                    let (x, y) = if independent_variable == "y" {
+                        (value, input)
+                    } else {
+                        (input, value)
+                    };
+                    let within_domain = expression
+                        .domain_restrictions
+                        .iter()
+                        .all(|restriction| restriction.contains(x, y, &variables, degree_mode));
+                    (value.is_finite()
+                        && within_domain
+                        && (!dependent_log_scale || value > 0.0))
+                        .then_some(value)
+                }),
             });
         }
         let Some(domain) = expression.domain.as_ref() else {
             continue;
         };
         let (kind, points) = if let Some((x_ast, y_ast)) = expression.parametric_ast.as_ref() {
-            let step = (domain.max - domain.min) / (sample_count - 1) as f64;
-            let points = (0..sample_count)
-                .map(|index| {
-                    let parameter = domain.min + index as f64 * step;
-                    let mut curve_variables = variables.clone();
-                    curve_variables.insert("t".to_string(), parameter);
-                    let x = x_ast.evaluate_with_variables(0.0, &curve_variables, degree_mode);
-                    let y = y_ast.evaluate_with_variables(0.0, &curve_variables, degree_mode);
-                    (x.is_finite() && y.is_finite()).then_some(NativePoint { x, y })
-                })
-                .collect();
+            let points = sample_curve_batch_unrolled(domain.min, domain.max, sample_count, |parameter| {
+                let mut curve_variables = variables.clone();
+                curve_variables.insert("t".to_string(), parameter);
+                let x = x_ast.evaluate_with_variables(0.0, &curve_variables, degree_mode);
+                let y = y_ast.evaluate_with_variables(0.0, &curve_variables, degree_mode);
+                (x.is_finite() && y.is_finite()).then_some(NativePoint { x, y })
+            });
             ("parametric", points)
         } else if let Some(radius_ast) = expression.polar_ast.as_ref() {
-            let step = (domain.max - domain.min) / (sample_count - 1) as f64;
-            let points = (0..sample_count)
-                .map(|index| {
-                    let theta = domain.min + index as f64 * step;
-                    let mut curve_variables = variables.clone();
-                    curve_variables.insert("theta".to_string(), theta);
-                    let radius =
-                        radius_ast.evaluate_with_variables(0.0, &curve_variables, degree_mode);
-                    let theta_radians = if degree_mode {
-                        theta.to_radians()
-                    } else {
-                        theta
-                    };
-                    let x = radius * theta_radians.cos();
-                    let y = radius * theta_radians.sin();
-                    (x.is_finite() && y.is_finite()).then_some(NativePoint { x, y })
-                })
-                .collect();
+            let points = sample_curve_batch_unrolled(domain.min, domain.max, sample_count, |theta| {
+                let mut curve_variables = variables.clone();
+                curve_variables.insert("theta".to_string(), theta);
+                let radius = radius_ast.evaluate_with_variables(0.0, &curve_variables, degree_mode);
+                let theta_radians = if degree_mode {
+                    theta.to_radians()
+                } else {
+                    theta
+                };
+                let x = radius * theta_radians.cos();
+                let y = radius * theta_radians.sin();
+                (x.is_finite() && y.is_finite()).then_some(NativePoint { x, y })
+            });
             ("polar", points)
         } else {
             continue;

@@ -518,6 +518,7 @@ export class Plot {
   private figureSize: { widthMm: number; heightMm: number } = { ...DEFAULT_FIGURE_SIZE };
   private figureTheme: FigureTheme = "paper";
   private darkInterface = false;
+  private forcedFigureTheme = false;
   private showGrid = true;
   private showAxes = true;
   private showFrame = false;
@@ -597,6 +598,46 @@ export class Plot {
   private readonly onExpressionVariables: (
     variables: Array<{ expressionId: string; name: string; value: number }>,
   ) => void;
+  private readonly onChange: (() => void) | undefined;
+  private changeTimer: number | undefined;
+  private pendingChange = false;
+  private changeSignature = "";
+
+  /** Coalesces change notifications so hosts receive at most one callback per frame. */
+  private changed(): void {
+    if (!this.onChange || this.destroyed) return;
+    const signature = [
+      this.viewport.xMin, this.viewport.xMax, this.viewport.yMin, this.viewport.yMax,
+      this.axisScales.x, this.axisScales.y,
+      this.figureLayout.rows, this.figureLayout.columns,
+      this.figureTheme,
+      this.is3dMode ? "3d" : "2d",
+      this.dslMode ? this.dslSource : this.expressionSignature(),
+    ].join("|");
+    if (signature === this.changeSignature) return;
+    this.changeSignature = signature;
+    if (this.pendingChange) return;
+    this.pendingChange = true;
+    this.changeTimer = window.setTimeout(() => {
+      this.changeTimer = undefined;
+      this.pendingChange = false;
+      this.onChange?.();
+    }, 0);
+  }
+
+  /** Summarises expression content so edits are reported as graph changes. */
+  private expressionSignature(): string {
+    return this.expressions
+      .map((expression) => [
+        expression.latex,
+        expression.visible ? 1 : 0,
+        expression.color,
+        expression.lineWidth,
+        expression.lineStyle,
+        expression.panelIndex,
+      ].join("~"))
+      .join(";");
+  }
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
@@ -608,6 +649,7 @@ export class Plot {
     onExpressionVariables: (
       variables: Array<{ expressionId: string; name: string; value: number }>,
     ) => void = () => {},
+    onChange: (() => void) | undefined = undefined,
   ) {
     const context = canvas.getContext("2d");
     if (!context) {
@@ -619,6 +661,7 @@ export class Plot {
     this.onDslDiagnostics = onDslDiagnostics;
     this.onDslGraph = onDslGraph;
     this.onExpressionVariables = onExpressionVariables;
+    this.onChange = onChange;
     const plotWrap = canvas.parentElement;
     if (!plotWrap) throw new Error("The graph canvas must be inside the plot area.");
     this.figureView = document.createElement("div");
@@ -877,8 +920,14 @@ export class Plot {
     this.draw();
   }
 
-  setFigureTheme(theme: FigureTheme): void {
+  /**
+   * Sets the figure palette. Hosts that render inside a dark document can pass
+   * `force: true` to keep the requested palette instead of the automatic
+   * dark-mode override.
+   */
+  setFigureTheme(theme: FigureTheme, options: { force?: boolean } = {}): void {
     this.figureTheme = theme;
+    this.forcedFigureTheme = options.force ?? false;
     this.draw();
   }
 
@@ -1131,6 +1180,74 @@ export class Plot {
 
   getViewportBounds(): Viewport {
     return { ...this.viewport };
+  }
+
+  /** Returns the figure-level state used to build a Graph Spec. */
+  getFigureState(): {
+    layout: { rows: number; columns: number };
+    axisScales: ViewportScales;
+    size: { widthMm: number; heightMm: number };
+    theme: FigureTheme;
+    appearance: {
+      showGrid: boolean;
+      showAxes: boolean;
+      showFrame: boolean;
+      tickDirection: FigureTickDirection;
+      showLegend: boolean;
+    };
+    xAxis: {
+      tickPositions?: number[];
+      tickFormatter?: "auto" | "scientific" | "fixed";
+      tickPrecision?: number;
+      minorTicks?: boolean;
+      minorTickCount?: number;
+    };
+    yAxis: {
+      tickPositions?: number[];
+      tickFormatter?: "auto" | "scientific" | "fixed";
+      tickPrecision?: number;
+      minorTicks?: boolean;
+      minorTickCount?: number;
+    };
+    spines: Array<{ side: "top" | "bottom" | "left" | "right"; visible: boolean }>;
+    colorbar: {
+      normalization?: "linear" | "log" | "symlog" | "power";
+      gamma?: number;
+      extend?: "neither" | "both" | "min" | "max";
+    };
+  } {
+    return {
+      layout: { rows: this.figureLayout.rows, columns: this.figureLayout.columns },
+      axisScales: { ...this.axisScales },
+      size: { ...this.figureSize },
+      theme: this.figureTheme,
+      appearance: {
+        showGrid: this.showGrid,
+        showAxes: this.showAxes,
+        showFrame: this.showFrame,
+        tickDirection: this.tickDirection,
+        showLegend: this.showLegend,
+      },
+      xAxis: { ...this.xAxisOptions },
+      yAxis: { ...this.yAxisOptions },
+      spines: this.spines.map(({ side, visible }) => ({ side, visible })),
+      colorbar: {
+        normalization: this.colorbarNormalization,
+        gamma: this.colorbarGamma,
+        extend: this.colorbarExtend,
+      },
+    };
+  }
+
+  /** Returns the DSL source and slider values when the plot is in DSL mode. */
+  getDslState(): { source: string; sliderValues: Record<string, number> } | undefined {
+    if (!this.dslMode) return undefined;
+    return { source: this.dslSource, sliderValues: { ...this.sliderValues } };
+  }
+
+  /** Returns the expression-level slider values tracked by the plot. */
+  getExpressionSliderValues(): Record<string, number> {
+    return { ...this.expressionSliderValues };
   }
 
   get3DState(): {
@@ -1682,6 +1799,7 @@ export class Plot {
   }
 
   private draw(): void {
+    this.changed();
     if (this.is3dMode) {
       this.canvas.hidden = true;
       this.figureView.hidden = true;
@@ -2423,6 +2541,7 @@ export class Plot {
   }
 
   private getFigureTheme(): FigureTheme {
+    if (this.forcedFigureTheme) return this.figureTheme;
     if (this.darkInterface) return "night";
     switch (this.settings.theme) {
       case "NIGHT": return "night";

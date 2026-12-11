@@ -196,6 +196,81 @@ depend on the original data file. Specifications are validated on load and
 limited to 10 MB; imported tables remain capped at 100,000 rows and 1,000,000
 cells. Files from unsupported versions or with invalid values are rejected.
 
+## Embedding the calculator
+
+The package exposes two integration paths.
+
+`notebooks-graphing-calculator/embed` mounts the calculator directly in a
+host page and returns a controller:
+
+```js
+import { mountCalculator } from "notebooks-graphing-calculator/embed";
+
+const controller = mountCalculator(container, {
+  source: "y = sin(x)",       // or expressions: [{ latex: "y = sin(x)" }]
+  mode: "2d",                 // "2d" or "3d"
+  theme: "night",             // "paper", "night", or "monochrome"
+  interfaceTheme: "dark",     // "light" or "dark"
+});
+
+const spec = controller.getGraphSpec();      // Graph Spec v1
+controller.applyGraphSpec(spec);             // restore a saved graph
+const stop = controller.onGraphChange((next) => save(next));
+controller.destroy();
+```
+
+The standalone app also answers a parent page over `postMessage`. The protocol
+lives in `notebooks-graphing-calculator/embed-api` and is versioned:
+
+| Request | Payload | Effect |
+| --- | --- | --- |
+| `set-mode` | `{ mode: "2d" \| "3d" }` | Switch between 2D and 3D |
+| `set-expressions` | `{ expressions: [{ latex, color?, visible?, lineWidth?, lineStyle? }] }` | Replace the expression rows |
+| `set-dsl` | `{ source }` | Replace the DSL document |
+| `set-theme` | `{ theme: "paper" \| "night" \| "monochrome" }` | Change the figure palette |
+| `set-interface-theme` | `{ dark: boolean }` | Change the interface appearance |
+| `get-graph-spec` | – | Return the current Graph Spec v1 |
+| `apply-graph-spec` | `{ spec }` | Restore a Graph Spec v1 |
+
+Every request carries `{ source: "notebooks-calculator", version, id, type,
+payload }` and is answered with `{ ok, result?, error? }`. The calculator emits
+`ready` when it starts and `graph-changed` whenever the graph changes; both
+events are sent to the host window, which is the parent frame for an
+iframe-hosted calculator.
+
+A host should attach its message listener before it appends the iframe. If the
+listener is attached later, the first request still receives a `ready` event in
+reply, so a host can treat that as its handshake. Requests sent before the
+calculator has finished starting are dropped, so a host should repeat a request
+until it is answered.
+
+Hosts that render inside a dark document can pass a figure theme together with
+`interfaceTheme: "dark"`. The figure keeps the requested palette while the rest
+of the interface stays dark.
+
+### NoteBooks-Local
+
+NoteBooks-Local mounts the calculator for every `desmos` and `desmos3d` fence
+and adds a small action row under each graph:
+
+- **Save spec** downloads the live Graph Spec as `graph-spec.json`.
+- **Load spec** applies a Graph Spec that was edited elsewhere, which is how a
+  graph edited in the standalone calculator is carried back into the note.
+- **Reset** restores the graph to the note's own source.
+
+The live state of each graph is also kept in `localStorage` under
+`notebooks-local:graph-spec:v1:<note path>:<mode>:<source hash>`, so an
+adjusted graph survives re-rendering the note. The note's Markdown is never
+rewritten; the fenced source stays the source of truth.
+
+A fence may request a figure theme with `theme=paper|night|monochrome`:
+
+````markdown
+```desmos theme=paper height=480
+y = sin(x)
+```
+````
+
 ## Figure export
 
 The 2D toolbar can arrange expressions in one, two, or four panels and export
