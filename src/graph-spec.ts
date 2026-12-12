@@ -40,7 +40,7 @@ export type ImportedPlotType =
 
 export type GraphSpec = {
   version: 1;
-  mode: "expressions" | "dsl";
+  mode: "expressions" | "dsl" | "data";
   expressions: Array<{
     latex: string;
     color: string;
@@ -601,13 +601,14 @@ export function isGraphSpec(value: unknown): value is GraphSpec {
       isSliderMap(value.dsl.sliderValues));
   if (
     value.version !== GRAPH_SPEC_VERSION ||
-    (value.mode !== "expressions" && value.mode !== "dsl") ||
+    (value.mode !== "expressions" && value.mode !== "dsl" && value.mode !== "data") ||
     !Array.isArray(value.expressions) ||
     value.expressions.length > MAX_EXPRESSIONS ||
     !value.expressions.every(isExpression) ||
     !dslValid ||
     (value.mode === "dsl" && (value.dsl === undefined || value.expressions.length > 0)) ||
-    (value.importedData !== undefined && value.mode !== "expressions") ||
+    // v2.7: importedData may accompany any mode — "expressions", "data", or
+    // "dsl" (where it lives in the plot's persistent data layer).
     !isRecord(layout) ||
     !Number.isInteger(layout.rows) ||
     !Number.isInteger(layout.columns) ||

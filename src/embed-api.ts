@@ -8,7 +8,7 @@ import type { FigureTheme } from "./figure";
 export const EMBED_PROTOCOL_VERSION = 1;
 export const EMBED_MESSAGE_SOURCE = "notebooks-calculator";
 
-export type EmbedMode = "2d" | "3d";
+export type EmbedMode = "2d" | "3d" | "scientific" | "dsl" | "data";
 
 export type EmbedExpressionInput = {
   id?: string;
@@ -23,6 +23,7 @@ export type EmbedRequest =
   | { type: "set-mode"; mode: EmbedMode }
   | { type: "set-expressions"; expressions: EmbedExpressionInput[] }
   | { type: "set-dsl"; source: string }
+  | { type: "set-data"; importedData: unknown }
   | { type: "set-theme"; theme: FigureTheme }
   | { type: "set-interface-theme"; dark: boolean }
   | { type: "get-graph-spec" }
@@ -93,6 +94,7 @@ const REQUEST_TYPES: EmbedRequestType[] = [
   "set-mode",
   "set-expressions",
   "set-dsl",
+  "set-data",
   "set-theme",
   "set-interface-theme",
   "get-graph-spec",
@@ -100,7 +102,7 @@ const REQUEST_TYPES: EmbedRequestType[] = [
 ];
 
 function isEmbedMode(value: unknown): value is EmbedMode {
-  return value === "2d" || value === "3d";
+  return value === "2d" || value === "3d" || value === "scientific" || value === "dsl" || value === "data";
 }
 
 function isFigureTheme(value: unknown): value is FigureTheme {

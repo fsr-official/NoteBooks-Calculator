@@ -5,6 +5,7 @@ import {
   isEmbedRequestEnvelope,
   type CalculatorEmbedController,
   type EmbedExpressionInput,
+  type EmbedMode,
   type EmbedRequestEnvelope,
 } from "./embed-api";
 import { handleEmbedRequest, type EmbedTransport } from "./embed-bridge";
@@ -15,7 +16,7 @@ export const EMBED_CHANGE_EVENT = "notebooks-calculator:graph-changed";
 export type EmbedWindowHandlers = {
   getGraphSpec(): GraphSpec;
   applyGraphSpec(spec: GraphSpec): void | Promise<void>;
-  setMode(mode: "2d" | "3d"): void | Promise<void>;
+  setMode(mode: EmbedMode): void | Promise<void>;
   setExpressions(expressions: EmbedExpressionInput[]): void | Promise<void>;
   setDsl(source: string): void | Promise<void>;
   setTheme(theme: "paper" | "night" | "monochrome"): void | Promise<void>;

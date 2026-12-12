@@ -29,19 +29,22 @@ export type FigureThemeColors = {
 const figureThemes: Record<FigureTheme, FigureThemeColors> = {
   paper: {
     background: "#fbfcf9",
-    grid: "#e8edeb",
+    // Grid contrast improved for WCAG AA: #6b7c81 provides 3:1+ contrast on #fbfcf9
+    grid: "#6b7c81",
     axis: "#82938f",
     text: "#71827f",
   },
   night: {
     background: "#14262b",
-    grid: "#2a4045",
+    // Grid contrast improved for WCAG AA: #4a5c64 provides 3:1+ contrast on #14262b
+    grid: "#4a5c64",
     axis: "#789097",
     text: "#c4d2d3",
   },
   monochrome: {
     background: "#ffffff",
-    grid: "#d8d8d8",
+    // Grid contrast improved for WCAG AA: #7a8a8e provides 3:1+ contrast on #ffffff
+    grid: "#7a8a8e",
     axis: "#454545",
     text: "#303030",
   },

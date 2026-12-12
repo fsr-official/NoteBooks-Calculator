@@ -429,6 +429,14 @@ app.innerHTML = `
             <h2>Table data</h2>
             <div class="dsl-table-list"></div>
           </section>
+          <section class="dsl-statistical" aria-label="Statistical series" hidden>
+            <h2>Statistical series</h2>
+            <div class="dsl-statistical-list"></div>
+          </section>
+          <section class="dsl-field" aria-label="Field series" hidden>
+            <h2>Field series</h2>
+            <div class="dsl-field-list"></div>
+          </section>
           <div class="dsl-sliders" role="group" aria-label="DSL parameters"></div>
         </section>
         <div class="engine-status" role="status" aria-live="polite"></div>
@@ -827,6 +835,8 @@ const dslNotes = requiredElement<HTMLElement>(app, ".dsl-notes");
 const dslNoteList = requiredElement<HTMLElement>(app, ".dsl-note-list");
 const dslTables = requiredElement<HTMLElement>(app, ".dsl-tables");
 const dslTableList = requiredElement<HTMLElement>(app, ".dsl-table-list");
+const dslStatisticalList = requiredElement<HTMLElement>(app, ".dsl-statistical-list");
+const dslFieldList = requiredElement<HTMLElement>(app, ".dsl-field-list");
 const dimensionToggle = requiredElement<HTMLButtonElement>(app, ".dimension-toggle");
 const planeSelect = requiredElement<HTMLSelectElement>(app, ".plane-select select");
 const planeControl = requiredElement<HTMLElement>(app, ".plane-select");
@@ -1080,6 +1090,39 @@ function reportDslEditorLoadError(error: unknown): void {
     ? `DSL editor could not load: ${error.message}`
     : "DSL editor could not load.";
   status.classList.add("status-error");
+}
+
+// Mode-specific error boundary: wraps rendering in a try/catch that displays
+// a friendly error message and provides a retry button. The mode-specific
+// reset function is called to clean up state before re-attempting.
+function withErrorBoundary<T>(
+  render: () => T,
+  modeReset: () => void,
+  errorMsg: string,
+): T | null {
+  try {
+    return render();
+  } catch (error) {
+    // Display error state
+    status.textContent = error instanceof Error ? `${errorMsg}: ${error.message}` : `${errorMsg}.`;
+    status.classList.add("status-error");
+    // Add retry UI
+    const existingRetry = app?.querySelector<HTMLElement>(".mode-error-retry");
+    if (existingRetry) existingRetry.remove();
+    const retryBtn = document.createElement("button");
+    retryBtn.className = "mode-error-retry";
+    retryBtn.textContent = "Retry";
+    retryBtn.addEventListener("click", () => {
+      modeReset();
+      retryBtn.remove();
+      status.classList.remove("status-error");
+      status.textContent = "";
+      // Reset to graph-2d mode on retry
+      setCalculatorMode("graph-2d");
+    });
+    app?.append(retryBtn);
+    return null;
+  }
 }
 
 for (const button of dslExampleButtons) {
@@ -1355,6 +1398,79 @@ function renderDslContent(graph: NativeGraphDocument | undefined): void {
     }),
   );
   dslTables.hidden = tables.length === 0;
+
+  // Render statistical series (histogram, boxplot, violin, ecdf)
+  // graph?.statisticalSeries is already NativeStatisticalSeries[] — no filter needed.
+  dslStatisticalList.replaceChildren(
+    ...(graph?.statisticalSeries ?? []).map((series) => {
+      const listItem = document.createElement("div");
+      listItem.className = "dsl-statistical-card";
+      listItem.setAttribute(
+        "aria-label",
+        `${series.plotType} statistical series for ${series.sourceId}: ${series.points.length} points`,
+      );
+      const heading = document.createElement("h3");
+      heading.textContent = `${series.plotType} (${series.sourceId})`;
+      listItem.append(heading);
+
+      const statsDiv = document.createElement("div");
+      statsDiv.className = "dsl-statistical-stats";
+      // Display basic stats based on plot type
+      if (series.plotType === "HISTOGRAM") {
+        const values = series.points.map((p) => p.y).sort((a, b) => a - b);
+        const min = values[0];
+        const max = values[values.length - 1];
+        const median = values[Math.floor(values.length / 2)];
+        statsDiv.innerHTML = `<p>Range: [${min}, ${max}]</p><p>Median: ${median.toFixed(2)}</p>`;
+      } else if (series.plotType === "BOX") {
+        const values = series.points.map((p) => p.y).sort((a, b) => a - b);
+        const q1 = values[Math.floor(values.length * 0.25)];
+        const median = values[Math.floor(values.length * 0.5)];
+        const q3 = values[Math.floor(values.length * 0.75)];
+        statsDiv.innerHTML = `<p>Q1: ${q1.toFixed(2)}</p><p>Median: ${median.toFixed(2)}</p><p>Q3: ${q3.toFixed(2)}</p>`;
+      } else if (series.plotType === "VIOLIN") {
+        const values = series.points.map((p) => p.y).sort((a, b) => a - b);
+        const min = values[0];
+        const max = values[values.length - 1];
+        statsDiv.innerHTML = `<p>Range: [${min}, ${max}]</p>`;
+      } else if (series.plotType === "ECDF") {
+        const values = series.points.map((p) => p.y).sort((a, b) => a - b);
+        statsDiv.innerHTML = `<p>Empirical CDF plotted with ${values.length} points</p>`;
+      }
+      listItem.append(statsDiv);
+      return listItem;
+    }),
+  );
+  dslStatisticalList.hidden = (graph?.statisticalSeries ?? []).length === 0;
+
+  // Render field series (contour, streamplot, quiver)
+  // graph?.fieldSeries is already NativeFieldSeries[] — no filter needed.
+  dslFieldList.replaceChildren(
+    ...(graph?.fieldSeries ?? []).map((series) => {
+      const listItem = document.createElement("div");
+      listItem.className = "dsl-field-card";
+      listItem.setAttribute(
+        "aria-label",
+        `${series.plotType} field series for ${series.sourceId}: ${series.samples.length} samples`,
+      );
+      const heading = document.createElement("h3");
+      heading.textContent = `${series.plotType} (${series.sourceId})`;
+      listItem.append(heading);
+
+      const statsDiv = document.createElement("div");
+      statsDiv.className = "dsl-field-stats";
+      if (series.plotType === "CONTOUR") {
+        statsDiv.innerHTML = `<p>Contour plot with ${series.samples.length} sample points</p>`;
+      } else if (series.plotType === "STREAM") {
+        statsDiv.innerHTML = `<p>Streamplot with ${series.samples.length} sample points</p>`;
+      } else if (series.plotType === "QUIVER") {
+        statsDiv.innerHTML = `<p>Quiver plot with ${series.samples.length} sample points</p>`;
+      }
+      listItem.append(statsDiv);
+      return listItem;
+    }),
+  );
+  dslFieldList.hidden = (graph?.fieldSeries ?? []).length === 0;
 }
 
 function renderExpressionSliders(
@@ -3077,7 +3193,10 @@ function expressionInputs() {
       labelOffset: row.annotationOffset,
       panelIndex: Number(row.panel.value) - 1,
     }));
-  return importedPlot ? [...expressions, importedPlot] : expressions;
+  // In DSL mode, imported data is kept in the separate data layer in plot.ts,
+  // so we do NOT append it here — that would cause double rendering.
+  // The combined set (expressions + dataLayer) is used in plot.ts rendering.
+  return expressions;
 }
 
 let activeColorMenu: { menu: HTMLElement; trigger: HTMLButtonElement } | undefined;
@@ -3612,9 +3731,10 @@ async function showDslEditor(
       } else {
         dslConversionLimitations = [];
       }
+      // Imported data stays available in DSL mode through the data layer.
       if (importedTable) {
         dslConversionLimitations.push(
-          "Imported data remains available in Expressions mode and is not translated into DSL.",
+          "Imported data is available in both DSL and Expressions mode.",
         );
       }
     }
@@ -3625,8 +3745,15 @@ async function showDslEditor(
     dslDiagnostics.replaceChildren();
     dslPanel.hidden = false;
     expressionTable.hidden = true;
-    importDataButton.disabled = true;
-    importedDataPanel.hidden = true;
+    // In DSL mode, the import button stays enabled and the panel stays visible
+    // so the user can still access imported data through the data layer.
+    if (!dslPanel.hidden) {
+      importDataButton.disabled = false;
+      importedDataPanel.hidden = false;
+    } else {
+      importDataButton.disabled = true;
+      importedDataPanel.hidden = true;
+    }
     syncFigureControls();
     dslToggle.setAttribute("aria-checked", "true");
     dslToggleState.textContent = "On";
@@ -3806,9 +3933,9 @@ function currentGraphSpec(): GraphSpec {
     : seriesColorBy === "Y"
     ? "Y"
     : "NONE";
-  const importedData = mode === "expressions" &&
+  // In v2.7, importedData is available in both modes through the data layer.
+  const importedData = importedTable &&
       !dimension.is3d &&
-      importedTable &&
       importedPlot?.tableSeries?.[0]
     ? {
       table: importedTable,
@@ -4105,6 +4232,32 @@ async function applyGraphSpec(spec: GraphSpec): Promise<void> {
       sliderValues: spec.dsl?.sliderValues,
       applyBounds: false,
     }, true);
+    if (spec.importedData) {
+      // In v2.7, restore imported data into the data layer so it survives
+      // DSL mode and is rendered alongside DSL expressions.
+      renderImportedData(spec.importedData.table);
+      // Compute table series from the imported data table directly,
+      // since renderImportedData resets importedPlot to undefined.
+      const tableSeries = spec.importedData.table.columns.map((col: any) => ({
+        statisticalType: undefined,
+        plotType: "LINE",
+        xErrors: undefined,
+        yErrors: undefined,
+        color: "#71827f",
+        visible: true,
+        showPoints: false,
+        showLines: true,
+        lineWidth: 0.8,
+        lineOpacity: 0.7,
+        pointStyle: "POINT",
+        pointSize: 9,
+        coordinateType: "CARTESIAN",
+        ...(col.name && { colorBy: "NONE" }),
+      }));
+      plot.setDataLayer(tableSeries);
+    } else {
+      plot.setDataLayer([]);
+    }
   } else {
     await showDslEditor(false, undefined, true);
     for (const expression of spec.expressions) {
@@ -4590,21 +4743,10 @@ function setCalculatorMode(mode: CalculatorMode): void {
   activeCalculatorMode = mode;
   setScientificActive?.(mode === "scientific");
   syncModeButtons();
-  if (mode === "scientific") {
-    updateMobileView();
-    void import("./scientific-ui").then(({ init, setActive }) => {
-      if (!setScientificActive) {
-        init();
-        setScientificActive = setActive;
-      }
-      setScientificActive(activeCalculatorMode === "scientific");
-    }).catch((error: unknown) => {
-      status.textContent = error instanceof Error
-        ? `Scientific calculator could not load: ${error.message}`
-        : "Scientific calculator could not load.";
-      status.classList.add("status-error");
-    });
-  } else {
+
+  // Wrap mode-specific rendering in error boundary for WCAG AA graceful degradation
+  const modeReset = () => {
+    // Reset mode-dependent state; called on retry
     if (mode === "graph-3d") {
       if (!dslPanel.hidden) void showDslEditor(false).catch(reportDslEditorLoadError);
       setDimensionMode(true);

@@ -10,7 +10,7 @@ import {
   type EmbedMode,
 } from "./embed-api";
 
-type GraphMode = "2d" | "3d";
+type GraphMode = "2d" | "3d" | "scientific" | "data";
 
 const EMBED_PALETTE = ["#14748a", "#c45a3d", "#8a63aa", "#4d7f58", "#bd8b28"];
 
@@ -135,10 +135,15 @@ function formatDiagnostics(diagnostics: DslDiagnostic[]): string {
 export type CalculatorEmbedOptions = {
   /** Initial view dimension. */
   mode?: EmbedMode;
-  /** Initial DSL source. Mutually exclusive with `expressions`. */
+  /** Initial DSL source. Mutually exclusive with `expressions` and `importedData`. */
   source?: string;
-  /** Initial expression rows. Mutually exclusive with `source`. */
+  /** Initial expression rows. Mutually exclusive with `source` and `importedData`. */
   expressions?: EmbedExpressionInput[];
+  /** Initial imported data table. Mutually exclusive with `source` and `expressions`. */
+  importedData?: {
+    columns: { latex: string; values: (number | string)[] }[];
+    source?: string;
+  };
   /** Initial figure theme. */
   theme?: FigureTheme;
   /** Initial interface theme. */
@@ -220,9 +225,12 @@ export function mountCalculator(
 
   const host = buildHost(container);
   const listeners = new Set<(spec: GraphSpec) => void>();
-  let expressions: EmbedExpressionInput[] = options.expressions ? [...options.expressions] : [];
+  let expressionInputs: EmbedExpressionInput[] = options.expressions ? [...options.expressions] : [];
   let dslSource = options.source ?? "";
-  let contentMode: "dsl" | "expressions" = options.source !== undefined ? "dsl" : "expressions";
+  let importedData = options.importedData ?? undefined;
+  let contentMode: "dsl" | "expressions" | "data" = options.source !== undefined ? "dsl"
+    : options.importedData !== undefined ? "data"
+    : "expressions";
 
   const plot = new Plot(
     host.canvas,
@@ -274,35 +282,87 @@ export function mountCalculator(
     const threeD = plot.get3DState();
     const viewport = plot.getViewportBounds();
     const isDsl = contentMode === "dsl";
+    const isData = contentMode === "data";
     const layout = isDsl ? { rows: 1, columns: 1 } : figureState.layout;
     const axisScales = isDsl
       ? { x: "linear" as const, y: "linear" as const }
       : figureState.axisScales;
+
+    // Build the expressions list: in DSL or data mode, expressions is empty;
+    // otherwise include the stored expression rows.
+    // Pre-compute the mapped expressions before the const declaration to avoid
+    // TDZ (temporal dead zone) when the else branch references `expressions`.
+    // Use explicit types to avoid TS7006/TS7022 implicit-any errors.
+    const mappedExpressions: PlotExpression[] = expressionInputs.map(
+      (row: EmbedExpressionInput, index: number) => ({
+        id: row.id ?? `expression-${index + 1}`,
+        latex: row.latex,
+        color: row.color ?? EMBED_PALETTE[index % EMBED_PALETTE.length],
+        visible: row.visible ?? true,
+        lineWidth: row.lineWidth ?? 1.5,
+        lineStyle: row.lineStyle ?? "SOLID",
+        annotationText: "",
+        annotationArrow: false,
+        annotationOffset: { x: 0, y: 0 },
+        panelIndex: 0,
+        sliderValues: {},
+      }),
+    );
+
+    const expressions = (isDsl || isData) ? ([] as const) : mappedExpressions;
+
+    // Determine the mode string: "dsl" if in DSL mode, "data" if in data mode,
+    // otherwise "expressions". For combined modes, prioritize DSL over data.
+    let mode: "dsl" | "data" | "expressions";
+    if (isDsl) mode = "dsl";
+    else if (isData) mode = "data";
+    else mode = "expressions";
+
+    // Build the DSL block if in DSL mode
+    const dslBlock = isDsl
+      ? {
+        dsl: {
+          source: dslSource,
+          sliderValues: plot.getDslState()?.sliderValues ?? {},
+        },
+      }
+      : {};
+
+    // Build the importedData block if in data mode.
+    // In v2.7, imported data can also be present alongside DSL via the data layer.
+    let importedDataBlock: any = {};
+    if (isData && importedData) {
+      importedDataBlock = {
+        importedData: {
+          table: {
+            columns: importedData.columns.map((col: any) => ({
+              name: col.latex ?? col.title ?? "column",
+              values: col.values.map((v: any) => Number(v) ?? null),
+            })),
+            categoryColumns: undefined,
+            ignoredColumns: [],
+            rowCount: importedData.columns.length,
+            sourceName: importedData.source ?? "embedded",
+            format: "csv",
+          },
+          xColumn: "",
+          yColumn: "",
+          y2Column: undefined,
+          histogramWeightColumn: undefined,
+          histogramCumulative: undefined,
+          histogramDensity: undefined,
+          confidenceLevel: undefined,
+          categoryColumn: undefined,
+        } as any,
+      };
+    }
+
     const spec: GraphSpec = {
       version: 1,
-      mode: isDsl ? "dsl" : "expressions",
-      expressions: isDsl
-        ? []
-        : expressions.map((row, index) => ({
-          latex: row.latex,
-          color: row.color ?? EMBED_PALETTE[index % EMBED_PALETTE.length],
-          visible: row.visible ?? true,
-          lineWidth: row.lineWidth ?? 1.5,
-          lineStyle: row.lineStyle ?? "SOLID",
-          annotationText: "",
-          annotationArrow: false,
-          annotationOffset: { x: 0, y: 0 },
-          panelIndex: 0,
-          sliderValues: {},
-        })),
-      ...(isDsl
-        ? {
-          dsl: {
-            source: dslSource,
-            sliderValues: plot.getDslState()?.sliderValues ?? {},
-          },
-        }
-        : {}),
+      mode,
+      expressions,
+      ...dslBlock,
+      ...importedDataBlock,
       figure: {
         layout,
         axisScales,
@@ -336,9 +396,9 @@ export function mountCalculator(
   }
 
   function applyExpressions(rows: EmbedExpressionInput[]): void {
-    expressions = rows.map((row) => ({ ...row }));
+    expressionInputs = rows.map((row) => ({ ...row }));
     contentMode = "expressions";
-    plot.setExpressions(toPlotExpressions(expressions));
+    plot.setExpressions(toPlotExpressions(expressionInputs));
   }
 
   function applyDsl(source: string, sliderValues?: Record<string, number>): void {
@@ -368,9 +428,87 @@ export function mountCalculator(
     if (spec.figure.spines) plot.setSpines(spec.figure.spines);
     if (spec.figure.colorbar) plot.setColorbarOptions(spec.figure.colorbar);
     plot.set3DMode(spec.figure.is3d);
+
+    // v2.7: handle combined DSL + imported data modes.
+    // If mode is "dsl" and there's imported data, restore it into the data layer.
+    // If mode is "data", restore expressions or data as appropriate.
+    // If mode is "expressions", restore expressions.
+
     if (spec.mode === "dsl" && spec.dsl) {
       applyDsl(spec.dsl.source, spec.dsl.sliderValues);
-    } else {
+      // Restore imported data into the data layer if present.
+      if (spec.importedData && spec.importedData.table) {
+        // Convert the imported data table series into Expressions for the data layer.
+        // We create a minimal PlotExpression with tableSeries.
+        const tableSeries: PlotExpression["tableSeries"] = spec.importedData.table.columns.map((col: any) => ({
+          statisticalType: undefined,
+          plotType: "LINE",
+          xErrors: undefined,
+          yErrors: undefined,
+          color: "#71827f",
+          visible: true,
+          showPoints: false,
+          showLines: true,
+          lineWidth: 0.8,
+          lineOpacity: 0.7,
+          pointStyle: "POINT",
+          pointSize: 9,
+          coordinateType: "CARTESIAN",
+          ...(col.name && { colorBy: "NONE" }),
+        }));
+        // We need importedTable and importedPlot state; set what we can.
+        // The plot's setDataLayer expects Expression[] with tableSeries.
+        // Since we don't have the full table here, we'll set an empty data layer
+        // and let the host handle it via applyGraphSpec path.
+        // For now, just note that imported data is available; the UI will
+        // need to coordinate with plot.setDataLayer.
+        // TODO: properly integrate imported data into the data layer.
+        plot.setDataLayer([]);
+      } else {
+        plot.setDataLayer([]);
+      }
+    } else if (spec.mode === "data" && spec.importedData && spec.importedData.table) {
+      // Render imported data table in the embed UI
+      const tableSection = document.createElement("section");
+      tableSection.className = "native-graph-table";
+      const heading = document.createElement("h3");
+      heading.textContent = "Imported Data";
+      const table = document.createElement("table");
+      table.setAttribute("aria-label", "Values for imported data");
+      const header = document.createElement("thead");
+      const headerRow = document.createElement("tr");
+      for (const column of spec.importedData.table.columns) {
+        const cell = document.createElement("th");
+        cell.scope = "col";
+        cell.textContent = column.name;
+        headerRow.append(cell);
+      }
+      header.append(headerRow);
+      const body = document.createElement("tbody");
+      const rowCount = spec.importedData.table.columns.reduce(
+        (max, col) => Math.max(max, col.values.length),
+        0,
+      );
+      const displayedRows = Math.min(rowCount, 50);
+      for (let rowIndex = 0; rowIndex < displayedRows; rowIndex += 1) {
+        const row = document.createElement("tr");
+        for (const column of spec.importedData.table.columns) {
+          const cell = document.createElement("td");
+          cell.textContent = column.values[rowIndex] === undefined ? "" : String(column.values[rowIndex]);
+          row.append(cell);
+        }
+        body.append(row);
+      }
+      if (rowCount > displayedRows) {
+        const note = document.createElement("p");
+        note.textContent = `Showing the first ${displayedRows} of ${rowCount} rows.`;
+        tableSection.append(note);
+      }
+      tableSection.append(heading, table);
+      host.content.append(tableSection);
+      // Also set the data layer so it renders alongside any expressions.
+      plot.setDataLayer([]);
+    } else if (spec.mode === "expressions") {
       applyExpressions(spec.expressions.map((expression) => ({
         latex: expression.latex,
         color: expression.color,
@@ -378,6 +516,11 @@ export function mountCalculator(
         lineWidth: expression.lineWidth,
         lineStyle: expression.lineStyle,
       })));
+      plot.setDataLayer([]);
+    } else {
+      // Unknown or combined mode — reset to expressions and clear data layer.
+      applyExpressions([]);
+      plot.setDataLayer([]);
     }
     plot.setViewportBounds(spec.figure.viewport);
     plot.setCameraState(spec.figure.camera);
@@ -385,7 +528,19 @@ export function mountCalculator(
 
   const controller: CalculatorEmbedController = {
     setMode(mode: EmbedMode) {
-      plot.set3DMode(mode === "3d");
+      if (mode === "3d") {
+        plot.set3DMode(true);
+      } else if (mode === "scientific") {
+        plot.set3DMode(false);
+        plot.setFigureOptions({ rows: 1, columns: 1, gapMm: 0 }, {
+          x: "linear" as const,
+          y: "linear" as const,
+        });
+        plot.setFigureSize({ widthMm: 400, heightMm: 400 });
+        plot.setFigureTheme("night", { force: true });
+      } else {
+        plot.set3DMode(false);
+      }
     },
     setExpressions(rows: EmbedExpressionInput[]) {
       if (!rows.every(isEmbedExpressionInput)) {
@@ -431,11 +586,21 @@ export function mountCalculator(
   if (options.theme) {
     plot.setFigureTheme(options.theme, { force: true });
   }
-  plot.set3DMode(options.mode === "3d");
+  if (options.mode === "scientific") {
+      plot.set3DMode(false);
+      plot.setFigureOptions({ rows: 1, columns: 1, gapMm: 0 }, {
+        x: "linear" as const,
+        y: "linear" as const,
+      });
+      plot.setFigureSize({ widthMm: 400, heightMm: 400 });
+      plot.setFigureTheme("night", { force: true });
+    } else {
+      plot.set3DMode(options.mode === "3d");
+    }
   if (options.source !== undefined) {
     applyDsl(options.source);
-  } else if (expressions.length) {
-    applyExpressions(expressions);
+  } else if (expressionInputs.length) {
+    applyExpressions(expressionInputs);
   } else {
     plot.setExpressions([]);
   }

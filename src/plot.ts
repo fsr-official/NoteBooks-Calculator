@@ -551,6 +551,12 @@ export class Plot {
   private colorbarExtend: "neither" | "both" | "min" | "max" = "neither";
   private settings: NativeGraphSettings = {};
   private expressions: Expression[] = [];
+  /**
+   * Imported-data layer. It is owned by the session rather than by the active
+   * mode, so a DSL session and an imported table can be rendered together and
+   * survive mode switches.
+   */
+  private dataLayer: Expression[] = [];
   private samples = new Map<string, Float64Array>();
   private pathSamples = new Map<string, Float64Array>();
   private pathKinds = new Map<string, "parametric" | "polar" | "implicit" | "sequence">();
@@ -612,7 +618,8 @@ export class Plot {
       this.figureLayout.rows, this.figureLayout.columns,
       this.figureTheme,
       this.is3dMode ? "3d" : "2d",
-      this.dslMode ? this.dslSource : this.expressionSignature(),
+      this.dslMode ? this.dslSource : "",
+      this.expressionSignature(),
     ].join("|");
     if (signature === this.changeSignature) return;
     this.changeSignature = signature;
@@ -627,7 +634,7 @@ export class Plot {
 
   /** Summarises expression content so edits are reported as graph changes. */
   private expressionSignature(): string {
-    return this.expressions
+    return this.renderedExpressions()
       .map((expression) => [
         expression.latex,
         expression.visible ? 1 : 0,
@@ -637,6 +644,16 @@ export class Plot {
         expression.panelIndex,
       ].join("~"))
       .join(";");
+  }
+
+  /**
+   * The active mode's expressions plus the imported-data layer. The data layer
+   * is appended last so it draws on top of the mode's own curves, matching the
+   * ordering used before the layers were separated.
+   */
+  private renderedExpressions(): Expression[] {
+    if (this.dataLayer.length === 0) return this.expressions;
+    return [...this.expressions, ...this.dataLayer];
   }
 
   constructor(
@@ -831,15 +848,26 @@ export class Plot {
     }, 55);
   }
 
+  /**
+   * Replaces the imported-data layer. The layer is independent of the active
+   * mode, so DSL expressions and an imported table are drawn together and the
+   * table survives every mode switch.
+   */
+  setDataLayer(expressions: Expression[]): void {
+    this.dataLayer = expressions;
+    this.syncPolarProjection();
+    this.draw();
+  }
+
   private syncPolarProjection(): void {
-    const enabled = this.expressions.some((expression) =>
+    const enabled = this.renderedExpressions().some((expression) =>
       expression.tableSeries?.some((series) => series.coordinateType === "POLAR")
     );
     if (enabled && !this.polarMode) {
       this.viewportBeforePolar = { ...this.viewport };
       const maximumRadius = Math.max(
         1,
-        ...this.expressions.flatMap((expression) =>
+        ...this.renderedExpressions().flatMap((expression) =>
           (expression.tableSeries ?? [])
             .filter((series) => series.coordinateType === "POLAR")
             .flatMap((series) => series.points.map((point) => Math.hypot(point.x, point.y)))
@@ -1375,7 +1403,7 @@ export class Plot {
       }
     };
 
-    for (const expression of this.expressions) {
+    for (const expression of this.renderedExpressions()) {
       if (!expression.visible || expression.variableName || expression.text !== undefined) continue;
       const style = styleFor(expression);
       if (expression.tableSeries) {
@@ -1618,10 +1646,10 @@ export class Plot {
       showFrame: this.showFrame,
       tickDirection: this.tickDirection,
       showLegend: this.showLegend,
-      legend: figureLegendItems(this.expressions),
-      colorbar: figureColorbar(this.expressions)
+      legend: figureLegendItems(this.renderedExpressions()),
+      colorbar: figureColorbar(this.renderedExpressions())
         ? {
-            ...figureColorbar(this.expressions)!,
+            ...figureColorbar(this.renderedExpressions())!,
             normalization: this.colorbarNormalization,
             gamma: this.colorbarGamma,
             extend: this.colorbarExtend,
@@ -1630,7 +1658,7 @@ export class Plot {
       size: { ...this.figureSize },
       layout: { ...layout },
       panels: Array.from({ length: layout.rows * layout.columns }, (_, panelIndex) => {
-        const panelExpressions = this.expressions.filter(
+        const panelExpressions = this.renderedExpressions().filter(
           (expression) => (expression.panelIndex ?? 0) === panelIndex,
         );
         const panelPrimitives = primitives.filter((primitive) =>
@@ -1852,7 +1880,7 @@ export class Plot {
     context.beginPath();
     context.rect(0, 0, width, height);
     context.clip();
-    for (const expression of this.expressions) {
+    for (const expression of this.renderedExpressions()) {
       if (!expression.visible) continue;
       if (expression.variableName) continue;
       if (expression.text !== undefined) continue;
@@ -2309,7 +2337,7 @@ export class Plot {
   }
 
   private drawLegend(): void {
-    const items = figureLegendItems(this.expressions);
+    const items = figureLegendItems(this.renderedExpressions());
     if (items.length === 0) return;
     const { context, width } = this;
     context.save();
@@ -2360,7 +2388,7 @@ export class Plot {
   }
 
   private drawColorbar(): void {
-    const colorbar = figureColorbar(this.expressions);
+    const colorbar = figureColorbar(this.renderedExpressions());
     if (!colorbar) return;
     const { context, width, height } = this;
     const barHeight = Math.min(120, Math.max(48, height * 0.25));

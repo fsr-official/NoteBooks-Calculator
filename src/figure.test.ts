@@ -133,7 +133,7 @@ describe("figure export model", () => {
     const svg = renderFigureSvg(figure);
 
     expect(svg).toContain('fill="#14262b"');
-    expect(svg).toContain('stroke="#2a4045"');
+    expect(svg).toContain('stroke="#4a5c64"');
     expect(svg).toContain('stroke="#789097"');
     expect(svg).toContain('fill="#c4d2d3"');
     expect(svg).toContain(`stroke="${lightenGraphColor("#14748a")}" stroke-width="2"`);

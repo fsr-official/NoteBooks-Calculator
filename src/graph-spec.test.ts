@@ -110,6 +110,58 @@ describe("versioned graph specifications", () => {
     expect(parseGraphSpec(serializeGraphSpec(withDslDraft))).toEqual(withDslDraft);
   });
 
+  it("carries imported data alongside DSL source in the same specification", () => {
+    const dslWithData: GraphSpec = {
+      ...spec,
+      mode: "dsl",
+      expressions: [],
+      dsl: { source: "y=sin(x)", sliderValues: {} },
+      figure: {
+        ...spec.figure,
+        layout: { rows: 1, columns: 1 },
+        axisScales: { x: "linear", y: "linear" },
+      },
+      importedData: {
+        table: {
+          columns: [
+            { name: "x", values: [1, 2, 3] },
+            { name: "y", values: [4, 5, 6] },
+          ],
+          rowCount: 3,
+          sourceName: "scatter.csv",
+          format: "csv",
+        },
+        xColumn: "x",
+        yColumn: "y",
+        thirdColumn: "__row_index__",
+        zColumn: "__row_index__",
+        uColumn: "__row_index__",
+        vColumn: "__row_index__",
+        plotType: "LINE",
+        stepWhere: "PRE",
+        showPoints: true,
+        pointStyle: "POINT",
+        pointSize: 9,
+        colorBy: "Y",
+        colorMap: "viridis",
+        showColorbar: true,
+      },
+    };
+    expect(parseGraphSpec(serializeGraphSpec(dslWithData))).toEqual(dslWithData);
+
+    // DSL mode still requires linear scales for data-backed plot families.
+    expect(() => serializeGraphSpec({
+      ...dslWithData,
+      figure: { ...dslWithData.figure, axisScales: { x: "log", y: "linear" } },
+    })).toThrow(/invalid or unsupported/);
+
+    // DSL mode still forbids expression rows.
+    expect(() => serializeGraphSpec({
+      ...dslWithData,
+      expressions: spec.expressions,
+    })).toThrow(/invalid or unsupported/);
+  });
+
   it("rejects malformed, unsupported, or oversized specifications", () => {
     expect(() => parseGraphSpec("{")).toThrow(/valid JSON/);
     expect(() => parseGraphSpec(JSON.stringify({ ...spec, version: 2 })))

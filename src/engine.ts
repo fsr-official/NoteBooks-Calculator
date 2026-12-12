@@ -244,6 +244,39 @@ export type NativeGraphDocument = {
     zMin?: number;
     zMax?: number;
   };
+  // Rust serializes these with `#[serde(rename_all = "camelCase")]` and skips
+  // them when empty, so they are optional camelCase fields on the JS side.
+  statisticalSeries?: NativeStatisticalSeries[];
+  fieldSeries?: NativeFieldSeries[];
+};
+
+export type NativeFieldSample = {
+  x: number;
+  y: number;
+  value?: number;
+  u?: number;
+  v?: number;
+};
+
+export type NativeStatisticalSeries = {
+  plotType: "HISTOGRAM" | "BOX" | "VIOLIN" | "ECDF";
+  sourceId: string;        // id of the %table expression
+  xLabel: string;
+  yLabel: string;
+  points: Array<{ x: number; y: number }>;
+  weights?: Array<number>;
+  bins?: number;
+  visible: boolean;
+  color?: string;
+};
+
+export type NativeFieldSeries = {
+  plotType: "CONTOUR" | "STREAM" | "QUIVER";
+  sourceId: string;        // id of the %table expression
+  samples: Array<NativeFieldSample>;
+  levels?: number;
+  visible: boolean;
+  color?: string;
 };
 
 export type NativeDslSampleResult =

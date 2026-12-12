@@ -394,12 +394,49 @@ pub struct NativeTableSeries {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct NativeStatisticalSeries {
+    pub plot_type: String,       // HISTOGRAM | BOX | VIOLIN | ECDF
+    pub source_id: String,       // id of the %table expression
+    pub x_label: String,
+    pub y_label: String,
+    pub points: Vec<NativePoint>,
+    pub weights: Option<Vec<f64>>,
+    pub bins: Option<usize>,
+    pub visible: bool,
+    pub color: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeFieldSeries {
+    pub plot_type: String,       // CONTOUR | STREAM | QUIVER
+    pub source_id: String,       // id of the %table expression
+    pub samples: Vec<NativeFieldSample>,
+    pub levels: Option<usize>,
+    pub visible: bool,
+    pub color: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct NativeFieldSample {
+    pub x: f64,
+    pub y: f64,
+    pub value: Option<f64>,
+    pub u: Option<f64>,
+    pub v: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct NativeGraphDocument {
     pub expressions: Vec<NativeGraphExpression>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub settings: Option<NativeGraphSettings>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub bounds: Option<Bounds>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub statistical_series: Vec<NativeStatisticalSeries>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub field_series: Vec<NativeFieldSeries>,
     #[serde(skip)]
     point_asts: HashMap<String, (super::Expr, super::Expr)>,
     #[serde(skip)]
@@ -3613,6 +3650,242 @@ fn compile_desmos_dsl_with_mode(source: &str, is_3d: bool) -> CompileResult {
                         output.locations.insert(id, (line_number, 1));
                     }
                 }
+                "cycle" => {
+                    let Some((preset_name, rest)) = rest.split_once(char::is_whitespace) else {
+                        diagnostics.push(diagnostic(
+                            "error",
+                            "E_DIRECTIVE_SYNTAX",
+                            "Use '%cycle colors=viridia|plasma|inferno|magma|cet-perceptually-uniform'.",
+                            line_number,
+                            1,
+                            None,
+                            None,
+                        ));
+                        index += 1;
+                        continue;
+                    };
+                    if preset_name != "colors" {
+                        diagnostics.push(diagnostic(
+                            "error",
+                            "E_DIRECTIVE_SYNTAX",
+                            "Invalid cycle preset name. Use 'colors'.",
+                            line_number,
+                            1,
+                            None,
+                            None,
+                        ));
+                    } else {
+                        let attrs = parse_directive_attributes(
+                            rest.trim(),
+                            line_number,
+                            line_text.find(rest).unwrap_or(0) + 1,
+                            &mut diagnostics,
+                        );
+                        let color_cycle = attrs
+                            .iter()
+                            .find(|a| a.key == "color")
+                            .and_then(|a| string_value(&a.value))
+                            .map(str::to_string);
+                        if output.settings.is_some() {
+                            diagnostics.push(diagnostic(
+                                "error",
+                                "E_DUP_ATTR",
+                                "Only one '%settings' or '%options' directive is allowed.",
+                                line_number,
+                                1,
+                                None,
+                                None,
+                            ));
+                        } else {
+                            output.settings = Some(
+                                BTreeMap::from([(
+                                    "colorCycle".to_string(),
+                                    json!(color_cycle.unwrap_or("viridis".to_string())),
+                                )]),
+                            );
+                        }
+                    }
+                }
+                "animate" => {
+                    let Some((attr_name, rest)) = rest.split_once(char::is_whitespace) else {
+                        diagnostics.push(diagnostic(
+                            "error",
+                            "E_DIRECTIVE_SYNTAX",
+                            "Use '%animate slider=name frames=N fps=N'.",
+                            line_number,
+                            1,
+                            None,
+                            None,
+                        ));
+                        index += 1;
+                        continue;
+                    };
+                    let mut slider_name = None;
+                    let mut frames: Option<usize> = None;
+                    let mut fps: Option<f64> = None;
+                    let attrs = parse_directive_attributes(
+                        rest.trim(),
+                        line_number,
+                        line_text.find(rest).unwrap_or(0) + 1,
+                        &mut diagnostics,
+                    );
+                    for attr in attrs {
+                        match attr.key.as_str() {
+                            "slider" => {
+                                slider_name = string_value(&attr.value).map(str::to_string);
+                            }
+                            "frames" => {
+                                frames = string_value(&attr.value)
+                                    .and_then(|v| v.parse::<usize>().ok());
+                            }
+                            "fps" => {
+                                fps = string_value(&attr.value)
+                                    .and_then(|v| v.parse::<f64>().ok());
+                            }
+                            _ => {
+                                diagnostics.push(diagnostic(
+                                    "error",
+                                    "E_UNKNOWN_ATTR",
+                                    format!("Unknown animate attribute '{}'.", attr.key),
+                                    line_number,
+                                    attr.col,
+                                    None,
+                                    Some(&attr.key),
+                                ));
+                            }
+                        }
+                    }
+                    if let (Some(slider), Some(frame)) = (slider_name, frames) {
+                        let mut anim_settings = BTreeMap::new();
+                        anim_settings.insert("slider".to_string(), json!(slider));
+                        if let Some(f) = frames {
+                            anim_settings.insert("frames".to_string(), json!(f));
+                        }
+                        if let Some(fps_val) = fps {
+                            anim_settings.insert("fps".to_string(), json!(fps_val));
+                        }
+                        if output.settings.is_some() {
+                            diagnostics.push(diagnostic(
+                                "error",
+                                "E_DUP_ATTR",
+                                "Only one '%settings' or '%options' directive is allowed.",
+                                line_number,
+                                1,
+                                None,
+                                None,
+                            ));
+                        } else {
+                            output.settings = Some(anim_settings);
+                        }
+                    }
+                }
+                "export" => {
+                    let Some((attr_name, rest)) = rest.split_once(char::is_whitespace) else {
+                        diagnostics.push(diagnostic(
+                            "error",
+                            "E_DIRECTIVE_SYNTAX",
+                            "Use '%export svg=file.pdf size=180x110mm'.",
+                            line_number,
+                            1,
+                            None,
+                            None,
+                        ));
+                        index += 1;
+                        continue;
+                    };
+                    let mut export_settings = BTreeMap::new();
+                    let attrs = parse_directive_attributes(
+                        rest.trim(),
+                        line_number,
+                        line_text.find(rest).unwrap_or(0) + 1,
+                        &mut diagnostics,
+                    );
+                    for attr in attrs {
+                        match attr.key.as_str() {
+                            "svg" | "pdf" => {
+                                export_settings.insert(attr.key.to_string(), json!(string_value(&attr.value).unwrap_or_default()));
+                            }
+                            "size" => {
+                                export_settings.insert("size".to_string(), json!(string_value(&attr.value).unwrap_or_default()));
+                            }
+                            _ => {
+                                diagnostics.push(diagnostic(
+                                    "error",
+                                    "E_UNKNOWN_ATTR",
+                                    format!("Unknown export attribute '{}'.", attr.key),
+                                    line_number,
+                                    attr.col,
+                                    None,
+                                    Some(&attr.key),
+                                ));
+                            }
+                        }
+                    }
+                    if output.settings.is_some() {
+                        diagnostics.push(diagnostic(
+                            "error",
+                            "E_DUP_ATTR",
+                            "Only one '%settings' or '%options' directive is allowed.",
+                            line_number,
+                            1,
+                            None,
+                            None,
+                        ));
+                    } else {
+                        output.settings = Some(export_settings);
+                    }
+                }
+                "import" => {
+                    let Some((attr_name, rest)) = rest.split_once(char::is_whitespace) else {
+                        diagnostics.push(diagnostic(
+                            "error",
+                            "E_DIRECTIVE_SYNTAX",
+                            "Use '%import npy=file.npy' or '%import csv=file.csv'.",
+                            line_number,
+                            1,
+                            None,
+                            None,
+                        ));
+                        index += 1;
+                        continue;
+                    };
+                    let import_type = attr_name.to_lowercase();
+                    let path = rest.trim();
+                    if import_type != "npy" && import_type != "csv" {
+                        diagnostics.push(diagnostic(
+                            "error",
+                            "E_UNSUPPORTED_DIRECTIVE",
+                            format!("Unsupported import type '{}'. Use 'npy' or 'csv'.", import_type),
+                            line_number,
+                            1,
+                            None,
+                            None,
+                        ));
+                    } else {
+                        // Store as a table expression with a source attribute;
+                        // the TS layer will resolve the file and populate columns.
+                        let table_id = format!("import_{}", line_number);
+                        if !valid_id(&table_id) || table_id.starts_with(RESERVED_ID_PREFIX) {
+                            diagnostics.push(diagnostic(
+                                "error",
+                                "E_BAD_ID",
+                                format!("Invalid table id '{table_id}'."),
+                                line_number,
+                                1,
+                                Some(&table_id),
+                                None,
+                            ));
+                        } else if assign_id(&table_id, line_number, 1, &mut ids, &mut diagnostics) {
+                            output.expressions.push(json!({
+                                "id": table_id,
+                                "type": "table",
+                                "source": { "type": import_type, "path": path }
+                            }));
+                            output.locations.insert(table_id, (line_number, 1));
+                            active_table = Some(output.expressions.len() - 1);
+                        }
+                    }
+                }
                 "folder" => diagnostics.push(diagnostic(
                     "error",
                     "E_UNSUPPORTED_DIRECTIVE",
@@ -5350,6 +5623,8 @@ pub fn compile_native_desmos_dsl_with_mode(source: &str, is_3d: bool) -> NativeC
             expressions,
             settings,
             bounds: document.bounds,
+            statistical_series: Vec::new(),
+            field_series: Vec::new(),
             point_asts,
             sequence_asts,
         }),
