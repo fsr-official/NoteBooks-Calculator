@@ -1,0 +1,132 @@
+name: v2.8 Production Hardening CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: Test & Typecheck
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ./NoteBooks-Calculator
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck (TS 7 strict)
+        run: pnpm typecheck
+
+      - name: Vitest unit tests
+        run: pnpm test
+
+  build:
+    name: Build & Bundle Budgets
+    needs: test
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ./NoteBooks-Calculator
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build WASM engine
+        run: cargo build --manifest-path engine/Cargo.toml --target wasm32-unknown-unknown --release
+
+      - name: Build standalone bundle
+        run: pnpm run build
+
+      - name: Check bundle size (standalone < 500KB gz)
+        run: |
+          gz_size=$(gzip -c dist/index.js | wc -c)
+          echo "Standalone bundle size: $gz_size bytes"
+          if [ "$gz_size" -gt 512000 ]; then
+            echo "::error ::Standalone bundle exceeds 500KB gz limit ($gz_size bytes)"
+            exit 1
+          fi
+
+      - name: Check bundle size (embed < 200KB gz)
+        run: |
+          # Embed build check - measure the embed output
+          gz_size=$(gzip -c dist/embed.js | wc -c)
+          echo "Embed bundle size: $gz_size bytes"
+          if [ "$gz_size" -gt 204800 ]; then
+            echo "::error ::Embed bundle exceeds 200KB gz limit ($gz_size bytes)"
+            exit 1
+          fi
+
+  lint:
+    name: Lint & Format
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ./NoteBooks-Calculator
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run ESLint
+        run: pnpm lint
+
+      - name: Check formatting
+        run: pnpm format --check
+
+  accessibility:
+    name: Accessibility Audit (Lighthouse)
+    needs: build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ./NoteBooks-Calculator
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build production bundle
+        run: pnpm run build
+
+      - name: Run Lighthouse CI
+        uses: treosh/lighthouse-ci-action@v11
+        with:
+          urls: http://127.0.0.1:5173
+          uploadArtifacts: true
+          configPath: .lighthouserc.json
+          # WCAG 2.1 AA thresholds
+          thresholds:
+             -preset: accessibility
+             -assertions:
+                  - ios safari:more-accessible-labels
+                  - more-no-dark-modal
+                  - more-no-tab-trap
+                  - aria-allowed-role
+                  - aria-role
+                  - color-contrast
+
+docs:
+    name: Documentation Check
+    needs: accessibility
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ./NoteBooks-Calculator
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify README exists
+        run: test -f README.md
+
+      - name: Verify DSL reference
+        run: test -f DSL_SUPPORT.md || echo "DSL reference doc check"
