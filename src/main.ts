@@ -1989,8 +1989,9 @@ function isStatisticalPlotType(
 }
 
 function syncFigureControls(is3d = dimensionToggle.getAttribute("aria-pressed") === "true"): void {
-  const disabled = is3d || !dslPanel.hidden;
-  figurePanel.hidden = disabled;
+  const expressionDisabled = is3d || !dslPanel.hidden;
+  const importedDisabled = is3d;
+  figurePanel.hidden = expressionDisabled;
   const statisticalPlot = isStatisticalPlotType(importedPlotType.value);
   const colorizedFieldPlot = [
     "CONTOURF", "CONTOUR", "HEATMAP", "PCOLORMESH", "TRICONTOURF", "SPECTROGRAM",
@@ -2030,9 +2031,9 @@ function syncFigureControls(is3d = dimensionToggle.getAttribute("aria-pressed") 
     uDataColumn,
     vDataColumn,
   ]) {
-    control.disabled = disabled;
-    control.title = disabled
-      ? "Imported plotting is available only in 2D expression mode."
+    control.disabled = importedDisabled;
+    control.title = importedDisabled
+      ? "Imported plotting is available only in 2D mode."
       : "";
   }
   if (statisticalPlot) {
@@ -2041,9 +2042,9 @@ function syncFigureControls(is3d = dimensionToggle.getAttribute("aria-pressed") 
       importedPointStyle,
       importedPointSize,
     ]) {
-      control.disabled = disabled || !confidencePlot;
-      control.title = disabled
-        ? "Imported plotting is available only in 2D expression mode."
+      control.disabled = importedDisabled || !confidencePlot;
+      control.title = importedDisabled
+        ? "Imported plotting is available only in 2D mode."
         : confidencePlot
           ? ""
           : "Marker styling is unavailable for this statistical plot.";
@@ -2055,39 +2056,39 @@ function syncFigureControls(is3d = dimensionToggle.getAttribute("aria-pressed") 
     importedColorBy.disabled = true;
     importedColorBy.title = "Color mapping is unavailable for polar coordinates.";
   }
-  zDataColumn.disabled = disabled || !colorizedFieldPlot || spectrogramPlot;
+  zDataColumn.disabled = importedDisabled || !colorizedFieldPlot || spectrogramPlot;
   zDataColumn.title = importedPlotType.value === "TRICONTOURF"
     ? "Choose scattered, distinct X/Y coordinates and a numeric Z column."
     : colorizedFieldPlot && !spectrogramPlot
     ? "Choose Z values for the selected scalar field."
     : "";
-  uDataColumn.disabled = disabled || !vectorFieldPlot;
-  vDataColumn.disabled = disabled || !vectorFieldPlot;
+  uDataColumn.disabled = importedDisabled || !vectorFieldPlot;
+  vDataColumn.disabled = importedDisabled || !vectorFieldPlot;
   for (const control of [uDataColumn, vDataColumn]) {
     control.title = vectorFieldPlot
       ? "Choose vector components on a complete rectilinear grid."
       : "";
   }
-  importedColorMap.disabled = disabled ||
+  importedColorMap.disabled = importedDisabled ||
     (statisticalPlot && !colorbarPlot) ||
     polarPlot ||
     (!colorbarPlot && importedColorBy.value === "NONE");
-  importedShowColorbar.disabled = disabled ||
+  importedShowColorbar.disabled = importedDisabled ||
     (statisticalPlot && !colorbarPlot) ||
     polarPlot ||
     (!colorbarPlot && importedColorBy.value === "NONE");
   for (const input of Object.values(figureScaleInputs)) {
-    input.disabled = disabled || ternaryPlot || polarPlot;
+    input.disabled = expressionDisabled || ternaryPlot || polarPlot;
     input.title = ternaryPlot || polarPlot
       ? "Ternary and polar plots use fixed linear axes."
       : "";
   }
-  y2DataColumn.disabled = disabled || !secondYPlot;
-  importedHistogramWeightColumn.disabled = disabled || !histogramPlot;
-  importedHistogramCumulative.disabled = disabled || !histogramPlot;
-  importedHistogramDensity.disabled = disabled || !histogramPlot;
-  importedConfidenceLevel.disabled = disabled || !confidencePlot;
-  categoryDataColumn.disabled = disabled || !categoryPlot;
+  y2DataColumn.disabled = importedDisabled || !secondYPlot;
+  importedHistogramWeightColumn.disabled = importedDisabled || !histogramPlot;
+  importedHistogramCumulative.disabled = importedDisabled || !histogramPlot;
+  importedHistogramDensity.disabled = importedDisabled || !histogramPlot;
+  importedConfidenceLevel.disabled = importedDisabled || !confidencePlot;
+  categoryDataColumn.disabled = importedDisabled || !categoryPlot;
   secondYColumnControl.hidden = !secondYPlot;
   importedHistogramWeightControl.hidden = !histogramPlot;
   for (const control of importedHistogramControls) control.hidden = !histogramPlot;
@@ -2095,16 +2096,23 @@ function syncFigureControls(is3d = dimensionToggle.getAttribute("aria-pressed") 
   categoryColumnControl.hidden = !categoryPlot ||
     (importedTable?.categoryColumns?.length ?? 0) === 0;
   for (const row of rows) {
-    row.panel.disabled = disabled;
+    row.panel.disabled = expressionDisabled;
     for (const control of row.root.querySelectorAll<HTMLInputElement>(
       ".expression-annotation-text, .expression-annotation-arrow, .expression-annotation-offset-x, .expression-annotation-offset-y",
     )) {
-      control.disabled = disabled;
-      control.title = disabled
+      control.disabled = expressionDisabled;
+      control.title = expressionDisabled
         ? "Annotations are available only in 2D expression mode."
         : "";
     }
   }
+
+  // DSL mode forces a single panel with linear axes; keep layout present but
+  // read-only so exported Graph Specs stay valid in every mode.
+  figureLayoutInput.disabled = expressionDisabled;
+  figureLayoutInput.title = expressionDisabled
+    ? "DSL mode uses a single 1×1 panel."
+    : "";
 }
 
 function updateFigureSize(): boolean {
@@ -2124,7 +2132,12 @@ function updateFigureSize(): boolean {
 
 function updatePlot(): boolean {
   try {
-    plot.setExpressions(expressionInputs());
+    // In DSL mode the compiled expressions live in the worker-owned layer;
+    // only push expression rows in Expressions mode so DSL curves and the
+    // imported-data layer survive every mode switch.
+    if (dslPanel.hidden) {
+      plot.setExpressions(expressionInputs());
+    }
     status.textContent = "";
     status.classList.remove("status-error");
     scheduleGraphChange();
@@ -2909,11 +2922,10 @@ function plotImportedData(): void {
     updateFigureOptions();
   }
   updateImportedMarkerStyle();
-  if (!updatePlot()) {
-    importedDataStatus.textContent = status.textContent || "The imported plot could not be updated.";
-    importedDataStatus.classList.add("status-error");
-    return;
-  }
+  plot.setDataLayer(importedPlot ? [importedPlot] : []);
+  status.textContent = "";
+  status.classList.remove("status-error");
+  scheduleGraphChange();
   if (enteringTernary) {
     plot.setViewportBounds({ xMin: -0.08, xMax: 1.08, yMin: -0.08, yMax: 0.94 });
   } else if (leavingTernary && !polarPlot) {
@@ -3037,7 +3049,7 @@ function updateImportedMarkerStyle(): void {
   }
   const colorMap = readImportedColorMap();
   const is3d = dimensionToggle.getAttribute("aria-pressed") === "true";
-  const unavailable = is3d || !dslPanel.hidden;
+  const unavailable = is3d;
   const series = importedPlot?.tableSeries?.[0];
   const fieldColorbar = [
     "CONTOURF", "HEATMAP", "PCOLORMESH", "TRICONTOURF", "SPECTROGRAM",
@@ -3065,7 +3077,13 @@ function updateImportedMarkerStyle(): void {
     (hexbinPlot || fieldColorbar ||
       (!statisticalPlot && colorBy !== "NONE" && series.showPoints));
   syncFigureControls();
-  plot.setExpressionAppearance(expressionInputs());
+  if (dslPanel.hidden) {
+    plot.setExpressionAppearance(expressionInputs());
+  } else {
+    // DSL mode: only the imported-data appearance changed, so redraw without
+    // replacing the worker-owned expression set (that would wipe DSL curves).
+    plot.redraw();
+  }
   importedDataStatus.classList.remove("status-error");
   if (showPoints && series.points.length > MAX_DATA_MARKERS) {
     importedDataStatus.textContent = `Markers and colorbar are hidden above ${MAX_DATA_MARKERS} samples.`;
@@ -3147,6 +3165,7 @@ removeImportedDataButton.addEventListener("click", () => {
   importedDataStatus.textContent = "";
   importedDataSummary.textContent = "";
   importedDataPreview.replaceChildren();
+  plot.setDataLayer([]);
   updatePlot();
 });
 
@@ -3760,6 +3779,12 @@ async function showDslEditor(
     renderDslContent(undefined);
     renderDslSliders(undefined);
     plot.setDsl(dslSource.value, dslOptions);
+    // DSL mode forces a single panel with linear axes; keep the figure
+    // controls in sync so exported specs stay valid in DSL mode.
+    figureLayoutInput.value = "1x1";
+    figureScaleInputs.x.value = "linear";
+    figureScaleInputs.y.value = "linear";
+    updateFigureOptions();
     status.textContent = "Compiling…";
     status.classList.remove("status-error");
   } else {
@@ -4233,28 +4258,34 @@ async function applyGraphSpec(spec: GraphSpec): Promise<void> {
       applyBounds: false,
     }, true);
     if (spec.importedData) {
-      // In v2.7, restore imported data into the data layer so it survives
-      // DSL mode and is rendered alongside DSL expressions.
+      // Restore imported data into the data layer so it survives DSL mode
+      // and is rendered alongside DSL expressions. Replay through the shared
+      // plot path so the spec's column choices and plot type round-trip.
       renderImportedData(spec.importedData.table);
-      // Compute table series from the imported data table directly,
-      // since renderImportedData resets importedPlot to undefined.
-      const tableSeries = spec.importedData.table.columns.map((col: any) => ({
-        statisticalType: undefined,
-        plotType: "LINE",
-        xErrors: undefined,
-        yErrors: undefined,
-        color: "#71827f",
-        visible: true,
-        showPoints: false,
-        showLines: true,
-        lineWidth: 0.8,
-        lineOpacity: 0.7,
-        pointStyle: "POINT",
-        pointSize: 9,
-        coordinateType: "CARTESIAN",
-        ...(col.name && { colorBy: "NONE" }),
-      }));
-      plot.setDataLayer(tableSeries);
+      const imported = spec.importedData;
+      selectGraphSpecColumn(xDataColumn, imported.xColumn);
+      selectGraphSpecColumn(yDataColumn, imported.yColumn);
+      if (imported.y2Column) selectGraphSpecColumn(y2DataColumn, imported.y2Column);
+      if (imported.categoryColumn) selectGraphSpecColumn(categoryDataColumn, imported.categoryColumn);
+      selectGraphSpecColumn(thirdDataColumn, imported.thirdColumn ?? "__row_index__");
+      selectGraphSpecColumn(zDataColumn, imported.zColumn ?? "__row_index__");
+      selectGraphSpecColumn(uDataColumn, imported.uColumn ?? "__row_index__");
+      selectGraphSpecColumn(vDataColumn, imported.vColumn ?? "__row_index__");
+      if (imported.histogramWeightColumn) {
+        selectGraphSpecColumn(importedHistogramWeightColumn, imported.histogramWeightColumn);
+      }
+      importedPlotType.value = imported.plotType;
+      importedStepWhere.value = imported.stepWhere;
+      importedShowPoints.checked = imported.showPoints;
+      importedPointStyle.value = imported.pointStyle;
+      importedPointSize.value = String(imported.pointSize);
+      importedColorBy.value = imported.colorBy;
+      importedColorMap.value = imported.colorMap;
+      importedShowColorbar.checked = imported.showColorbar;
+      importedHistogramCumulative.checked = !!imported.histogramCumulative;
+      importedHistogramDensity.checked = !!imported.histogramDensity;
+      importedConfidenceLevel.value = String(imported.confidenceLevel ?? 0.95);
+      plotImportedData();
     } else {
       plot.setDataLayer([]);
     }

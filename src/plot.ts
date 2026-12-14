@@ -1206,6 +1206,11 @@ export class Plot {
     this.expressionSliderValues = { ...values };
   }
 
+  /** Redraws the last committed frame without changing expression or data state. */
+  redraw(): void {
+    this.draw();
+  }
+
   getViewportBounds(): Viewport {
     return { ...this.viewport };
   }
