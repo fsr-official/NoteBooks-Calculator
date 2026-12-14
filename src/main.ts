@@ -1056,18 +1056,22 @@ let dslConversionLimitations: string[] = [];
 
 async function ensureDslCodeEditor(): Promise<DslEditorController> {
   if (dslCodeEditorPromise) return dslCodeEditorPromise;
+  status.textContent = "Loading DSL editor…";
+  status.classList.remove("status-error");
   dslCodeEditorPromise = import("./dsl-editor")
-    .then(({ createDslEditor }) =>
-      createDslEditor(
+    .then(({ createDslEditor }) => {
+      status.textContent = "";
+      return createDslEditor(
         dslCodeEditorHost,
         dslSource.value,
         (source) => {
           dslSource.value = source;
         },
         explainDslDiagnostic,
-      )
-    )
+      );
+    })
     .catch((error: unknown) => {
+      status.textContent = "";
       dslCodeEditorPromise = undefined;
       throw error;
     });
@@ -1090,6 +1094,41 @@ function reportDslEditorLoadError(error: unknown): void {
     ? `DSL editor could not load: ${error.message}`
     : "DSL editor could not load.";
   status.classList.add("status-error");
+  const existing = app!.querySelector<HTMLElement>(".mode-error-retry");
+  if (existing) existing.remove();
+  const retry = document.createElement("button");
+  retry.type = "button";
+  retry.className = "mode-error-retry";
+  retry.textContent = "Retry DSL editor";
+  retry.addEventListener("click", () => {
+    retry.remove();
+    status.classList.remove("status-error");
+    status.textContent = "";
+    void ensureDslCodeEditor().catch(reportDslEditorLoadError);
+  });
+  app!.append(retry);
+}
+
+// Per-mode error boundary: reports a mode activation failure with a scoped
+// message and a retry button that re-attempts the same mode, so a failing 3D,
+// scientific, or DSL module degrades gracefully instead of leaving the
+// calculator blank (WCAG 2.1 AA).
+function reportModeError(mode: string, error: unknown): void {
+  status.textContent = `${mode} mode could not be activated: ${error instanceof Error ? error.message : String(error)}`;
+  status.classList.add("status-error");
+  const existing = app!.querySelector<HTMLElement>(".mode-error-retry");
+  if (existing) existing.remove();
+  const retry = document.createElement("button");
+  retry.type = "button";
+  retry.className = "mode-error-retry";
+  retry.textContent = `Retry ${mode}`;
+  retry.addEventListener("click", () => {
+    retry.remove();
+    status.classList.remove("status-error");
+    status.textContent = "";
+    void setCalculatorMode(mode as CalculatorMode);
+  });
+  app!.append(retry);
 }
 
 // Mode-specific error boundary: wraps rendering in a try/catch that displays
@@ -4771,9 +4810,13 @@ function syncModeButtons(): void {
 }
 
 function setCalculatorMode(mode: CalculatorMode): void {
-  activeCalculatorMode = mode;
-  setScientificActive?.(mode === "scientific");
-  syncModeButtons();
+  try {
+    activeCalculatorMode = mode;
+    setScientificActive?.(mode === "scientific");
+    syncModeButtons();
+  } catch (error) {
+    reportModeError(mode, error);
+  }
 
   // Wrap mode-specific rendering in error boundary for WCAG AA graceful degradation
   const modeReset = () => {

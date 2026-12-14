@@ -423,6 +423,55 @@ also deferred: browser video encoders depend on WebCodecs and codec support
 that varies by browser/device, while the evaluated browser toolkit is a
 substantial MPL-2.0 dependency. GIF is the supported animation format for now.
 
+## v2 Feature Matrix
+
+| Feature | Graph 2D | Graph 3D | Scientific | Data import | DSL Editor | Figure |
+| --- | --- | --- | --- | --- | --- | --- |
+| MathLive expressions (`y = sin(x)`) | ✓ | ✓ | — | — | — | — |
+| Rust/WASM DSL compiler (`@id: math`) | — | — | — | — | ✓ | — |
+| Native 3D surfaces & curves (Three.js) | — | ✓ | — | — | — | — |
+| CSV / NumPy data import | ✓ | ✓\* | — | ✓ | — | — |
+| Statistical, field & vector plots | ✓ | — | — | — | ✓ | — |
+| Multi-panel figures (1, 2, 4 panels) | ✓ | — | — | — | — | ✓ |
+| SVG / PDF vector export | ✓ | — | — | — | — | — |
+| Slider playback & GIF animation | ✓ | — | — | — | ✓ | — |
+| Scientific keypad, constants & history | — | — | ✓ | — | — | — |
+| Light / dark interface (saved preference) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+
+\* 3D import is limited to XY / XZ / YZ plane plots.
+
+## Migrating from Desmos
+
+This calculator is local-first: it does not call the Desmos API and does not send graph data to a server. Expression syntax overlaps with Desmos, but a few concepts map differently:
+
+| Desmos | This calculator |
+| --- | --- |
+| Free variables auto-become sliders | Free variables in MathLive expressions create sliders; in DSL use `@a [slider=(min,max,step)]: a=1` |
+| `0 <= t <= 1` parametric domain | `parametricDomain=(0,2\pi)` attribute or `%view` bounds |
+| Polar `r = f(\theta)` domain | `polarDomain=(0,2\pi)` attribute |
+| Table UI columns | Import CSV/NumPy, or `%table` blocks in DSL |
+| Implicit curves & inequalities | Not supported (native 2D plotting slice) |
+| Derivative notation | Not supported; no silent numerical substitution |
+| `polyfit` / `corrcoef` UI | `slope(xs,ys)`, `intercept(xs,ys)`, `r2(xs,ys)` reducers |
+| `export image` | SVG / PDF export from the 2D toolbar; GIF animation from sliders |
+| Desmos account / cloud sync | None — save as Graph Spec JSON or use localStorage |
+
+### Expression entry
+Enter a MathLive expression such as `y = sin(x)` in a row and press Enter. Free variables (`a`, `f`, …) become adjustable sliders starting at `[-10, 10]` with a `0.1` step. In DSL mode, open the DSL editor and compile a block such as:
+
+```
+%view x=(-8,8) y=(-4,10)
+@curve [color=#14748a]: y=sin(x)
+@a [slider=(-5,5,0.1)]: a=1
+@curve: y=a\sin(x)
+```
+
+### Graph spec
+Save and restore graphs with **Save JSON** / **Load JSON** (Graph Spec v1). A saved spec bundles expressions, DSL source, slider values, figure layout, viewport, 3D camera state, and imported table data — it does not depend on the original data file. The supported DSL subset and native-only extensions are documented in [DSL_SUPPORT.md](./DSL_SUPPORT.md).
+
+### What's intentionally not ported
+Implicit curves, inequalities, derivative notation, regression wizards, activities, classroom mode, and Desmos account features are out of scope.
+
 ## Checks
 
 ```sh
