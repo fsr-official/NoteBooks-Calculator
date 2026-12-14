@@ -132,6 +132,10 @@ pub struct GraphDocument {
     pub expressions: Vec<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bounds: Option<Bounds>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub statistical_series: Vec<NativeStatisticalSeries>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub field_series: Vec<NativeFieldSeries>,
     #[serde(skip)]
     locations: HashMap<String, (usize, usize)>,
 }
@@ -326,7 +330,7 @@ pub struct NativeCurveDomain {
     pub max: f64,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeTableColumn {
     pub latex: String,
@@ -358,9 +362,13 @@ pub struct NativeTableColumn {
     pub plot_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub step_where: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bins: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub levels: Option<usize>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeTableSeries {
     pub x_label: String,
@@ -392,7 +400,7 @@ pub struct NativeTableSeries {
     pub step_where: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeStatisticalSeries {
     pub plot_type: String,       // HISTOGRAM | BOX | VIOLIN | ECDF
@@ -406,7 +414,7 @@ pub struct NativeStatisticalSeries {
     pub color: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeFieldSeries {
     pub plot_type: String,       // CONTOUR | STREAM | QUIVER
@@ -417,7 +425,7 @@ pub struct NativeFieldSeries {
     pub color: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct NativeFieldSample {
     pub x: f64,
     pub y: f64,
@@ -2116,7 +2124,12 @@ fn compile_native_table(
     col: usize,
     degree_mode: bool,
     diagnostics: &mut Vec<Diagnostic>,
-) -> Option<(Vec<NativeTableColumn>, Vec<NativeTableSeries>)> {
+) -> Option<(
+    Vec<NativeTableColumn>,
+    Vec<NativeTableSeries>,
+    Vec<NativeStatisticalSeries>,
+    Vec<NativeFieldSeries>,
+)> {
     let table_error = |diagnostics: &mut Vec<Diagnostic>, code: &str, message: String| {
         diagnostics.push(diagnostic(
             "error",
@@ -2138,6 +2151,8 @@ fn compile_native_table(
     };
 
     let mut columns = Vec::with_capacity(raw_columns.len());
+    let mut statistical = Vec::new();
+    let mut field = Vec::new();
     for raw_column in raw_columns {
         let Some(latex) = raw_column.get("latex").and_then(Value::as_str) else {
             table_error(
@@ -2248,6 +2263,14 @@ fn compile_native_table(
                 .get("stepWhere")
                 .and_then(Value::as_str)
                 .map(str::to_string),
+            bins: raw_column
+                .get("bins")
+                .and_then(Value::as_u64)
+                .map(|value| value as usize),
+            levels: raw_column
+                .get("levels")
+                .and_then(Value::as_u64)
+                .map(|value| value as usize),
         });
     }
 
@@ -2365,43 +2388,79 @@ fn compile_native_table(
             .zip(&y_column.values)
             .map(|(&x, &y)| NativePoint { x, y })
             .collect();
-        series.push(NativeTableSeries {
-            x_label: x_column.latex.clone(),
-            y_label: y_column.latex.clone(),
-            points,
-            color: y_column
-                .color
-                .clone()
-                .or_else(|| x_column.color.clone())
-                .or_else(|| {
-                    expression
-                        .get("color")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                }),
-            visible: x_column.visible && y_column.visible,
-            show_points: y_column.points.or(x_column.points).unwrap_or(true),
-            show_lines: y_column
-                .lines
-                .or(x_column.lines)
-                .unwrap_or(plot_type == "STEP"),
-            line_width: y_column.line_width.or(x_column.line_width),
-            line_style: y_column
-                .line_style
-                .clone()
-                .or_else(|| x_column.line_style.clone()),
-            line_opacity: y_column.line_opacity.or(x_column.line_opacity),
-            point_style: y_column
-                .point_style
-                .clone()
-                .or_else(|| x_column.point_style.clone()),
-            point_size: y_column.point_size.or(x_column.point_size),
-            point_opacity: y_column.point_opacity.or(x_column.point_opacity),
-            x_errors: x_column.x_error.clone(),
-            y_errors: y_column.y_error.clone(),
-            plot_type: plot_type.to_string(),
-            step_where: step_where.map(str::to_string),
-        });
+        let color = y_column
+            .color
+            .clone()
+            .or_else(|| x_column.color.clone())
+            .or_else(|| {
+                expression
+                    .get("color")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            });
+        let visible = x_column.visible && y_column.visible;
+        match plot_type {
+            "HISTOGRAM" | "BOX" | "VIOLIN" | "ECDF" => statistical.push(
+                NativeStatisticalSeries {
+                    plot_type: plot_type.to_string(),
+                    source_id: id.to_string(),
+                    x_label: x_column.latex.clone(),
+                    y_label: y_column.latex.clone(),
+                    points,
+                    weights: None,
+                    bins: x_column.bins,
+                    visible,
+                    color: color.clone(),
+                },
+            ),
+            "CONTOUR" | "STREAM" | "QUIVER" => field.push(NativeFieldSeries {
+                plot_type: plot_type.to_string(),
+                source_id: id.to_string(),
+                samples: points
+                    .iter()
+                    .map(|point| NativeFieldSample {
+                        x: point.x,
+                        y: point.y,
+                        value: None,
+                        u: None,
+                        v: None,
+                    })
+                    .collect(),
+                levels: y_column
+                    .levels
+                    .or_else(|| x_column.levels),
+                visible,
+                color,
+            }),
+            _ => series.push(NativeTableSeries {
+                x_label: x_column.latex.clone(),
+                y_label: y_column.latex.clone(),
+                points,
+                color: color.clone(),
+                visible,
+                show_points: y_column.points.or(x_column.points).unwrap_or(true),
+                show_lines: y_column
+                    .lines
+                    .or(x_column.lines)
+                    .unwrap_or(plot_type == "STEP"),
+                line_width: y_column.line_width.or(x_column.line_width),
+                line_style: y_column
+                    .line_style
+                    .clone()
+                    .or_else(|| x_column.line_style.clone()),
+                line_opacity: y_column.line_opacity.or(x_column.line_opacity),
+                point_style: y_column
+                    .point_style
+                    .clone()
+                    .or_else(|| x_column.point_style.clone()),
+                point_size: y_column.point_size.or(x_column.point_size),
+                point_opacity: y_column.point_opacity.or(x_column.point_opacity),
+                x_errors: x_column.x_error.clone(),
+                y_errors: y_column.y_error.clone(),
+                plot_type: plot_type.to_string(),
+                step_where: step_where.map(str::to_string),
+            }),
+        }
     }
     if let Some(suffix) = y_columns.keys().next() {
         table_error(
@@ -2411,7 +2470,7 @@ fn compile_native_table(
         );
         return None;
     }
-    if series.is_empty() {
+    if series.is_empty() && statistical.is_empty() && field.is_empty() {
         table_error(
             diagnostics,
             "E_NATIVE_TABLE_PAIR",
@@ -2419,7 +2478,7 @@ fn compile_native_table(
         );
         return None;
     }
-    Some((columns, series))
+    Some((columns, series, statistical, field))
 }
 
 fn set_expression_attribute(
@@ -2889,6 +2948,14 @@ fn parse_view(
     })
 }
 
+fn is_coordinate_attribute(kind: &str, key: &str) -> bool {
+    match key {
+        "x" | "y" | "z" => kind == "point3",
+        "u" | "v" => kind == "vector",
+        _ => false,
+    }
+}
+
 fn parse_geometry_directive(
     rest: &str,
     kind: &str,
@@ -2938,6 +3005,7 @@ fn parse_geometry_directive(
     let mut attributes = Vec::new();
     let mut arguments = BTreeMap::new();
     let mut seen_arguments = HashSet::new();
+    let mut coordinates: BTreeMap<String, f64> = BTreeMap::new();
     for (offset, chunk) in chunks {
         let chunk = chunk.trim();
         let parsed = if chunk.starts_with('[') && chunk.ends_with(']') {
@@ -2972,9 +3040,63 @@ fn parse_geometry_directive(
                     continue;
                 };
                 arguments.insert(attribute.key, Value::String(value.to_string()));
+            } else if is_coordinate_attribute(kind, &attribute.key) {
+                match string_value(&attribute.value).and_then(|value| value.parse::<f64>().ok())
+                {
+                    Some(value) => {
+                        coordinates.insert(attribute.key.clone(), value);
+                    }
+                    None => {
+                        diagnostics.push(diagnostic(
+                            "error",
+                            "E_BAD_VALUE",
+                            format!(
+                                "Coordinate attribute '{}' must be a finite number.",
+                                attribute.key
+                            ),
+                            line,
+                            attribute.col,
+                            Some(id),
+                            Some(&attribute.key),
+                        ));
+                    }
+                }
             } else {
                 attributes.push(attribute);
             }
+        }
+    }
+
+    if !coordinates.is_empty() {
+        let has_tuple = ["at", "dir", "from", "to"]
+            .iter()
+            .any(|key| arguments.contains_key(*key));
+        if has_tuple {
+            diagnostics.push(diagnostic(
+                "error",
+                "E_DUP_ATTR",
+                format!(
+                    "Cannot combine coordinate tuple arguments with x/y/z attributes for '{id}'."
+                ),
+                line,
+                1,
+                Some(id),
+                None,
+            ));
+            return None;
+        }
+        if kind == "point3" {
+            let x = coordinates.get("x").copied().unwrap_or(0.0);
+            let y = coordinates.get("y").copied().unwrap_or(0.0);
+            let z = coordinates.get("z").copied().unwrap_or(0.0);
+            arguments.insert("at".to_string(), json!(format!("({x},{y},{z})")));
+        } else {
+            let x = coordinates.get("x").copied().unwrap_or(0.0);
+            let y = coordinates.get("y").copied().unwrap_or(0.0);
+            let u = coordinates.get("u").copied().unwrap_or(0.0);
+            let v = coordinates.get("v").copied().unwrap_or(0.0);
+            arguments.insert("from".to_string(), json!(format!("({x},{y},0)")));
+            arguments.insert("dir".to_string(), json!(format!("({u},{v},0)")));
         }
     }
 
@@ -3213,6 +3335,8 @@ fn compile_desmos_dsl_with_mode(source: &str, is_3d: bool) -> CompileResult {
                         "yError",
                         "plotType",
                         "stepWhere",
+                        "bins",
+                        "levels",
                         "drag",
                         "dragMode",
                     ]
@@ -3301,7 +3425,11 @@ fn compile_desmos_dsl_with_mode(source: &str, is_3d: bool) -> CompileResult {
                     } else if key == "plotType" || key == "stepWhere" {
                         let value = string_value(&attr.value).map(str::to_ascii_lowercase);
                         let accepted = if key == "plotType" {
-                            ["line", "step", "stem"].as_slice()
+                            [
+                                "line", "step", "stem", "histogram", "boxplot", "violin", "ecdf",
+                                "contour", "streamplot", "quiver",
+                            ]
+                            .as_slice()
                         } else {
                             ["pre", "post", "mid"].as_slice()
                         };
@@ -3314,10 +3442,27 @@ fn compile_desmos_dsl_with_mode(source: &str, is_3d: bool) -> CompileResult {
                                 "error",
                                 "E_BAD_VALUE",
                                 if key == "plotType" {
-                                    "'plotType' must be line, step, or stem.".to_string()
+                                    "'plotType' must be line, step, stem, histogram, boxplot, violin, ecdf, contour, streamplot, or quiver.".to_string()
                                 } else {
                                     "'stepWhere' must be pre, post, or mid.".to_string()
                                 },
+                                line_number,
+                                attr.col,
+                                None,
+                                Some(key),
+                            ));
+                        }
+                    } else if key == "bins" || key == "levels" {
+                        let value = string_value(&attr.value)
+                            .and_then(|value| value.parse::<usize>().ok())
+                            .filter(|&value| value > 0);
+                        if let Some(value) = value {
+                            column.insert(key.to_string(), json!(value));
+                        } else {
+                            diagnostics.push(diagnostic(
+                                "error",
+                                "E_BAD_VALUE",
+                                format!("'{key}' must be a positive integer."),
                                 line_number,
                                 attr.col,
                                 None,
@@ -3650,6 +3795,62 @@ fn compile_desmos_dsl_with_mode(source: &str, is_3d: bool) -> CompileResult {
                         output.locations.insert(id, (line_number, 1));
                     }
                 }
+                "surface" => {
+                    if !is_3d {
+                        diagnostics.push(diagnostic(
+                            "error",
+                            "E_NATIVE_3D_MODE",
+                            "'%surface' requires 3D mode.",
+                            line_number,
+                            1,
+                            None,
+                            None,
+                        ));
+                    } else {
+                        let Some((id, rest)) = rest.split_once(char::is_whitespace) else {
+                            diagnostics.push(diagnostic(
+                                "error",
+                                "E_DIRECTIVE_SYNTAX",
+                                "Use '%surface id z=f(x,y)'.",
+                                line_number,
+                                1,
+                                None,
+                                None,
+                            ));
+                            index += 1;
+                            continue;
+                        };
+                        let id = id.trim();
+                        if !valid_id(id) || id.starts_with(RESERVED_ID_PREFIX) {
+                            diagnostics.push(diagnostic(
+                                "error",
+                                "E_BAD_ID",
+                                format!("Invalid or reserved surface id '{id}'."),
+                                line_number,
+                                1,
+                                Some(id),
+                                None,
+                            ));
+                        } else if !rest.trim().starts_with("z=") {
+                            diagnostics.push(diagnostic(
+                                "error",
+                                "E_DIRECTIVE_SYNTAX",
+                                "A surface must be written as 'z=f(x,y)'.",
+                                line_number,
+                                1,
+                                Some(id),
+                                None,
+                            ));
+                        } else if assign_id(id, line_number, 1, &mut ids, &mut diagnostics) {
+                            output.expressions.push(json!({
+                                "id": id,
+                                "type": "surface",
+                                "latex": rest.trim()
+                            }));
+                            output.locations.insert(id.to_string(), (line_number, 1));
+                        }
+                    }
+                }
                 "cycle" => {
                     let Some((preset_name, rest)) = rest.split_once(char::is_whitespace) else {
                         diagnostics.push(diagnostic(
@@ -3686,6 +3887,11 @@ fn compile_desmos_dsl_with_mode(source: &str, is_3d: bool) -> CompileResult {
                             .find(|a| a.key == "color")
                             .and_then(|a| string_value(&a.value))
                             .map(str::to_string);
+                        let style_cycle = attrs
+                            .iter()
+                            .find(|a| a.key == "style")
+                            .and_then(|a| string_value(&a.value))
+                            .map(str::to_string);
                         if output.settings.is_some() {
                             diagnostics.push(diagnostic(
                                 "error",
@@ -3697,12 +3903,14 @@ fn compile_desmos_dsl_with_mode(source: &str, is_3d: bool) -> CompileResult {
                                 None,
                             ));
                         } else {
-                            output.settings = Some(
-                                BTreeMap::from([(
-                                    "colorCycle".to_string(),
-                                    json!(color_cycle.unwrap_or("viridis".to_string())),
-                                )]),
-                            );
+                            let mut cycle_settings = BTreeMap::from([(
+                                "colorCycle".to_string(),
+                                json!(color_cycle.unwrap_or("viridis".to_string())),
+                            )]);
+                            if let Some(style) = style_cycle {
+                                cycle_settings.insert("styleCycle".to_string(), json!(style));
+                            }
+                            output.settings = Some(cycle_settings);
                         }
                     }
                 }
@@ -4086,6 +4294,8 @@ pub fn compile_native_desmos_dsl_with_mode(source: &str, is_3d: bool) -> NativeC
     let mut expressions = Vec::new();
     let mut point_asts = HashMap::new();
     let mut sequence_asts = HashMap::new();
+    let mut statistical_series = Vec::new();
+    let mut field_series = Vec::new();
     for expression in &document.expressions {
         let Some(id) = expression.get("id").and_then(Value::as_str) else {
             continue;
@@ -4440,16 +4650,20 @@ pub fn compile_native_desmos_dsl_with_mode(source: &str, is_3d: bool) -> NativeC
                     });
                 }
                 "table" => {
-                    let Some((table_columns, table_series)) = compile_native_table(
-                        expression,
-                        id,
-                        line,
-                        col,
-                        degree_mode,
-                        &mut diagnostics,
-                    ) else {
+                    let Some((table_columns, table_series, table_statistical, table_field)) =
+                        compile_native_table(
+                            expression,
+                            id,
+                            line,
+                            col,
+                            degree_mode,
+                            &mut diagnostics,
+                        )
+                    else {
                         continue;
                     };
+                    statistical_series.extend(table_statistical);
+                    field_series.extend(table_field);
                     if !is_3d && expression.get("plane").is_some() {
                         diagnostics.push(diagnostic(
                             "warning",
@@ -5623,8 +5837,8 @@ pub fn compile_native_desmos_dsl_with_mode(source: &str, is_3d: bool) -> NativeC
             expressions,
             settings,
             bounds: document.bounds,
-            statistical_series: Vec::new(),
-            field_series: Vec::new(),
+            statistical_series,
+            field_series,
             point_asts,
             sequence_asts,
         }),
