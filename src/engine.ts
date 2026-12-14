@@ -772,7 +772,7 @@ function isNativeGraphDocument(value: unknown): value is NativeGraphDocument {
       return false;
     }
   }
-  if (value.bounds === undefined) return true;
+  if (value.bounds === undefined || value.bounds === null) return true;
   return isGraphBounds(value.bounds);
 }
 
