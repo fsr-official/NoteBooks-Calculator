@@ -3,6 +3,7 @@ import type {
   DslDiagnostic,
   DslSourceCompileResult,
   NativeGraphDocument,
+  NativeGraphOptions,
   NativeGraphSettings,
   NativeTableSeries,
 } from "./engine";
@@ -550,6 +551,7 @@ export class Plot {
   private colorbarGamma = 1;
   private colorbarExtend: "neither" | "both" | "min" | "max" = "neither";
   private settings: NativeGraphSettings = {};
+  private graphOptions: NativeGraphOptions = {};
   private expressions: Expression[] = [];
   /**
    * Imported-data layer. It is owned by the session rather than by the active
@@ -720,6 +722,9 @@ export class Plot {
       }
       if (event.data.dslMode) {
         this.settings = event.data.graph?.settings ?? {};
+        this.graphOptions = event.data.graph?.options ?? {};
+        if (this.graphOptions.graphpaper !== undefined) this.showGrid = this.graphOptions.graphpaper;
+        if (this.graphOptions.border !== undefined) this.showFrame = this.graphOptions.border;
         this.expressions = (event.data.graph?.expressions ?? []).map((expression, index) => ({
           id: expression.id,
           latex: expression.latex,
@@ -834,6 +839,7 @@ export class Plot {
     this.expressions = expressions;
     this.syncPolarProjection();
     this.settings = {};
+    this.graphOptions = {};
     this.samples.clear();
     this.pathSamples.clear();
     this.surfaceSamples.clear();
@@ -1039,6 +1045,7 @@ export class Plot {
     this.expressions = [];
     this.syncPolarProjection();
     this.settings = {};
+    this.graphOptions = {};
     this.samples.clear();
     this.pathSamples.clear();
     this.surfaceSamples.clear();
@@ -1306,6 +1313,7 @@ export class Plot {
 
   resetView(): void {
     if (this.destroyed) return;
+    if (this.isViewportLocked()) return;
     const positiveXRange = this.is3dMode
       ? this.axes.xLogScale || (this.plane === "yz" && this.axes.yLogScale)
       : this.axisScales.x === "log";
@@ -1710,12 +1718,17 @@ export class Plot {
     return { figure, svg: renderFigureSvg(figure) };
   }
 
+  private isViewportLocked(): boolean {
+    return this.dslMode && !this.is3dMode && this.graphOptions.lockViewport === true;
+  }
+
   zoom(factor: number): void {
     if (this.destroyed) return;
     if (this.is3dMode) {
       this.plot3d?.zoom(factor);
       return;
     }
+    if (this.isViewportLocked()) return;
     this.zoomAt(this.width / 2, this.height / 2, factor);
   }
 
@@ -3212,6 +3225,7 @@ export class Plot {
 
   private onPointerDown = (event: PointerEvent): void => {
     if (event.button !== 0) return;
+    if (this.isViewportLocked()) return;
     this.pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
     this.drag = { x: event.clientX, y: event.clientY };
     const surface = event.currentTarget as HTMLElement;
@@ -3224,6 +3238,7 @@ export class Plot {
   };
 
   private onPointerMove = (event: PointerEvent): void => {
+    if (this.isViewportLocked()) return;
     if (!this.pointers.has(event.pointerId)) return;
     this.pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
     if (this.pointers.size >= 2) {
@@ -3279,11 +3294,21 @@ export class Plot {
 
   private onWheel = (event: WheelEvent): void => {
     event.preventDefault();
+    if (this.isViewportLocked()) return;
     const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
     this.zoomAt(event.clientX - rect.left, event.clientY - rect.top, Math.exp(event.deltaY * 0.001));
   };
 
   private onCanvasKeyDown = (event: KeyboardEvent): void => {
+    if (
+      this.isViewportLocked() &&
+      ["Home", "+", "=", "-", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(
+        event.key,
+      )
+    ) {
+      event.preventDefault();
+      return;
+    }
     if (event.key === "Home") {
       event.preventDefault();
       this.resetView();

@@ -440,6 +440,8 @@ pub struct NativeGraphDocument {
     pub expressions: Vec<NativeGraphExpression>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub settings: Option<NativeGraphSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub options: Option<NativeGraphOptions>,
     pub bounds: Option<Bounds>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub statistical_series: Vec<NativeStatisticalSeries>,
@@ -466,6 +468,34 @@ pub struct NativeGraphSettings {
     pub degree_mode: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
+}
+
+/// Desmos calculator UI flags recognised by the native renderer. Keys that map
+/// onto native UI are applied below; anything else stays unsupported and is
+/// reported through `W_NATIVE_OPTIONS_UNSUPPORTED`.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeGraphOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keypad: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zoom_buttons: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub graphpaper: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expressions: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settings_menu: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub border: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lock_viewport: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub points_of_interest: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub single_variable_solutions: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expressions_collapsed: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -3915,7 +3945,7 @@ fn compile_desmos_dsl_with_mode(source: &str, is_3d: bool) -> CompileResult {
                     }
                 }
                 "animate" => {
-                    let Some((attr_name, rest)) = rest.split_once(char::is_whitespace) else {
+                    let Some((_attr_name, rest)) = rest.split_once(char::is_whitespace) else {
                         diagnostics.push(diagnostic(
                             "error",
                             "E_DIRECTIVE_SYNTAX",
@@ -3963,7 +3993,7 @@ fn compile_desmos_dsl_with_mode(source: &str, is_3d: bool) -> CompileResult {
                             }
                         }
                     }
-                    if let (Some(slider), Some(frame)) = (slider_name, frames) {
+                    if let (Some(slider), Some(_frame)) = (slider_name, frames) {
                         let mut anim_settings = BTreeMap::new();
                         anim_settings.insert("slider".to_string(), json!(slider));
                         if let Some(f) = frames {
@@ -3988,7 +4018,7 @@ fn compile_desmos_dsl_with_mode(source: &str, is_3d: bool) -> CompileResult {
                     }
                 }
                 "export" => {
-                    let Some((attr_name, rest)) = rest.split_once(char::is_whitespace) else {
+                    let Some((_attr_name, rest)) = rest.split_once(char::is_whitespace) else {
                         diagnostics.push(diagnostic(
                             "error",
                             "E_DIRECTIVE_SYNTAX",
@@ -5800,23 +5830,42 @@ pub fn compile_native_desmos_dsl_with_mode(source: &str, is_3d: bool) -> NativeC
             ));
         }
     }
-    if let Some(options) = document
-        .options
-        .as_ref()
-        .filter(|options| !options.is_empty())
-    {
-        diagnostics.push(diagnostic(
-            "warning",
-            "W_NATIVE_OPTIONS_UNSUPPORTED",
-            format!(
-                "The native renderer does not apply these Desmos calculator options: {}.",
-                options.keys().cloned().collect::<Vec<_>>().join(", ")
-            ),
-            1,
-            1,
-            None,
-            Some("options"),
-        ));
+    let mut native_options = NativeGraphOptions::default();
+    let mut unsupported_options = Vec::new();
+    if let Some(options) = &document.options {
+        for (key, value) in options {
+            let Some(enabled) = value.as_bool() else {
+                unsupported_options.push(key.clone());
+                continue;
+            };
+            match key.as_str() {
+                "keypad" => native_options.keypad = Some(enabled),
+                "zoomButtons" => native_options.zoom_buttons = Some(enabled),
+                "graphpaper" => native_options.graphpaper = Some(enabled),
+                "expressions" => native_options.expressions = Some(enabled),
+                "settingsMenu" => native_options.settings_menu = Some(enabled),
+                "border" => native_options.border = Some(enabled),
+                "lockViewport" => native_options.lock_viewport = Some(enabled),
+                "pointsOfInterest" => native_options.points_of_interest = Some(enabled),
+                "singleVariableSolutions" => native_options.single_variable_solutions = Some(enabled),
+                "expressionsCollapsed" => native_options.expressions_collapsed = Some(enabled),
+                _ => unsupported_options.push(key.clone()),
+            }
+        }
+        if !unsupported_options.is_empty() {
+            diagnostics.push(diagnostic(
+                "warning",
+                "W_NATIVE_OPTIONS_UNSUPPORTED",
+                format!(
+                    "The native renderer does not apply these Desmos calculator options: {}.",
+                    unsupported_options.join(", ")
+                ),
+                1,
+                1,
+                None,
+                Some("options"),
+            ));
+        }
     }
 
     let settings = (!matches!(
@@ -5836,6 +5885,7 @@ pub fn compile_native_desmos_dsl_with_mode(source: &str, is_3d: bool) -> NativeC
         output: ok.then_some(NativeGraphDocument {
             expressions,
             settings,
+            options: Some(native_options),
             bounds: document.bounds,
             statistical_series,
             field_series,
@@ -7596,7 +7646,7 @@ y_{net}=\tan\left(\arctan\left(-\frac{Ra_{ang}}{R\left(v_{ang}\right)^{2}}\right
     }
 
     #[test]
-    fn applies_supported_graph_settings_and_keeps_options_explicitly_unsupported() {
+    fn applies_supported_graph_settings_and_options() {
         let result = sample_native_desmos_dsl(
             r#"%settings xAxisArrowMode=both yAxisArrowMode=positive xAxisLabel="time (s)" yAxisLabel=height degreeMode=true theme=night
 @sine: y=sin(30)"#,
@@ -7619,20 +7669,34 @@ y_{net}=\tan\left(\arctan\left(-\frac{Ra_{ang}}{R\left(v_{ang}\right)^{2}}\right
         assert!((result.samples[0].values[0].unwrap() - 0.5).abs() < 1e-12);
 
         let options = sample_native_desmos_dsl(
-            "%options keypad=false zoomButtons=true\ny=x",
+            "%options keypad=false zoomButtons=true graphpaper=false border=true lockViewport=true images=true\ny=x",
             -1.0,
             1.0,
             -1.0,
             1.0,
             3,
         );
+        assert!(options.ok, "{:?}", options.diagnostics);
+        let stored = options.output.unwrap().options.unwrap();
+        assert_eq!(stored.keypad, Some(false));
+        assert_eq!(stored.zoom_buttons, Some(true));
+        assert_eq!(stored.graphpaper, Some(false));
+        assert_eq!(stored.border, Some(true));
+        assert_eq!(stored.lock_viewport, Some(true));
+        assert_eq!(stored.expressions, None);
+        assert_eq!(stored.settings_menu, None);
+
         let warning = options
             .diagnostics
             .iter()
             .find(|entry| entry.code == "W_NATIVE_OPTIONS_UNSUPPORTED")
             .unwrap();
-        assert!(warning.message.contains("keypad"));
-        assert!(warning.message.contains("zoomButtons"));
+        assert!(warning.message.contains("images"));
+        assert!(!warning.message.contains("keypad"));
+        assert!(!warning.message.contains("zoomButtons"));
+        assert!(!warning.message.contains("graphpaper"));
+        assert!(!warning.message.contains("border"));
+        assert!(!warning.message.contains("lockViewport"));
         assert_eq!(warning.field.as_deref(), Some("options"));
 
         let invalid_theme = compile_desmos_dsl("%settings theme=thermal\n@line: y=x");

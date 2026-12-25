@@ -113,6 +113,19 @@ export type NativeGraphSettings = {
   theme?: "PAPER" | "NIGHT" | "MONOCHROME";
 };
 
+export type NativeGraphOptions = {
+  keypad?: boolean;
+  zoomButtons?: boolean;
+  graphpaper?: boolean;
+  expressions?: boolean;
+  settingsMenu?: boolean;
+  border?: boolean;
+  lockViewport?: boolean;
+  pointsOfInterest?: boolean;
+  singleVariableSolutions?: boolean;
+  expressionsCollapsed?: boolean;
+};
+
 export type NativeTableColumn = {
   latex: string;
   values: number[];
@@ -236,6 +249,7 @@ export type NativeGraphDocument = {
     visible: boolean;
   }>;
   settings?: NativeGraphSettings;
+  options?: NativeGraphOptions;
   bounds?: {
     left: number;
     right: number;

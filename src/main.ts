@@ -807,6 +807,10 @@ const mobileViewTabs = requiredElement<HTMLElement>(app, ".mobile-view-tabs");
 const expressionsPanel = requiredElement<HTMLElement>(app, ".expressions");
 const graphPanel = requiredElement<HTMLElement>(app, ".graph-panel");
 const scientificPanel = requiredElement<HTMLElement>(app, "#scientific-panel");
+const scientificKeypad = requiredElement<HTMLElement>(app, "#scientific-keypad");
+const zoomControlButtons = Array.from(
+  app.querySelectorAll<HTMLButtonElement>('[data-zoom="in"], [data-zoom="out"]'),
+);
 const modeSidebar = requiredElement<HTMLElement>(app, "#mode-sidebar");
 const modeButtons = Array.from(app.querySelectorAll<HTMLButtonElement>("[data-calculator-mode]"));
 const sidebarToggle = requiredElement<HTMLButtonElement>(app, ".sidebar-toggle");
@@ -1339,6 +1343,7 @@ const plot = new Plot(
     renderDslFeedback(diagnostics);
   },
   (graph) => {
+    applyDslUiOptions(graph?.options);
     renderDslSliders(graph);
     renderDslContent(graph);
   },
@@ -1347,6 +1352,30 @@ const plot = new Plot(
 );
 updateGraphAppearance = (dark) => plot.setInterfaceTheme(dark);
 plot.setInterfaceTheme(activeAppearance === "dark");
+
+let dslUiOptions: NativeGraphDocument["options"];
+let dslUiSignature = "";
+
+// Applies the DSL document's `%options` calculator-UI flags to the surrounding
+// UI. DSL documents stay authoritative: options re-apply on every graph
+// update, and clearing them restores the defaults.
+function applyDslUiOptions(options: NativeGraphDocument["options"] | undefined): void {
+  const signature = JSON.stringify([
+    options?.keypad,
+    options?.zoomButtons,
+    options?.expressions,
+    options?.settingsMenu,
+  ]);
+  if (signature === dslUiSignature) return;
+  dslUiSignature = signature;
+  dslUiOptions = options;
+  scientificKeypad.hidden = options?.keypad === false;
+  for (const button of zoomControlButtons) {
+    button.hidden = options?.zoomButtons === false;
+  }
+  updateMobileView();
+  syncFigureControls();
+}
 
 function renderDslSliders(graph: NativeGraphDocument | undefined): void {
   if (isGifExporting && !graph) return;
@@ -2030,7 +2059,7 @@ function isStatisticalPlotType(
 function syncFigureControls(is3d = dimensionToggle.getAttribute("aria-pressed") === "true"): void {
   const expressionDisabled = is3d || !dslPanel.hidden;
   const importedDisabled = is3d;
-  figurePanel.hidden = expressionDisabled;
+  figurePanel.hidden = expressionDisabled || dslUiOptions?.settingsMenu === false;
   const statisticalPlot = isStatisticalPlotType(importedPlotType.value);
   const colorizedFieldPlot = [
     "CONTOURF", "CONTOUR", "HEATMAP", "PCOLORMESH", "TRICONTOURF", "SPECTROGRAM",
@@ -3213,7 +3242,8 @@ function updateMobileView(): void {
   const scientific = activeCalculatorMode === "scientific";
   scientificPanel.hidden = !scientific;
   sidebarResizer.hidden = scientific;
-  expressionsPanel.hidden = scientific || (isMobile && mobileView === "graph");
+  expressionsPanel.hidden =
+    scientific || (isMobile && mobileView === "graph") || dslUiOptions?.expressions === false;
   graphPanel.hidden = scientific || (isMobile && mobileView === "expressions");
   workspace.classList.toggle("scientific-active", scientific);
   calculatorRoot.classList.toggle("scientific-active", scientific);
@@ -3920,6 +3950,7 @@ async function showDslEditor(
     importedDataPanel.hidden = !importedTable;
     dslToggle.setAttribute("aria-checked", "false");
     dslToggleState.textContent = "Off";
+    applyDslUiOptions(undefined);
     updateFigureOptions();
     syncFigureControls();
     updatePlot();
@@ -4841,7 +4872,7 @@ function setCalculatorMode(mode: CalculatorMode): void {
               : "Choose Import data to load a CSV or NumPy file.";
             importDataButton.focus({ preventScroll: true });
           } else {
-            figurePanel.hidden = false;
+            figurePanel.hidden = dslUiOptions?.settingsMenu === false;
             const selectedTab = figureTabButtons.find((button) => button.getAttribute("aria-selected") === "true");
             selectedTab?.focus({ preventScroll: true });
           }

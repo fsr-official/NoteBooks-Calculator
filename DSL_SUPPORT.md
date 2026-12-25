@@ -384,7 +384,7 @@ are errors rather than silently ignored values.
 | `%view` | `%view x=(left,right) y=(bottom,top)` in 2D; in native 3D any subset of x/y/z ranges | Parsed and validated | **Rendered** as the initial viewport |
 | `%point3` | `%point3 id at=(x,y,z) [attrs]`; native-only 3D point | Not part of 2D compiler | **Rendered** with scalar definitions and sliders |
 | `%vector` | `%vector id dir=(dx,dy,dz)`, `at` + `dir`, or `from` + `to`; native-only 3D vector | Not part of 2D compiler | **Rendered** as a 3D arrow |
-| `%options` | Boolean calculator UI flags listed below | Parsed | Parsed only; unsupported flags are named in a warning because Desmos calculator UI options have no direct native equivalent |
+| `%options` | Boolean calculator UI flags listed below | Parsed | Keys listed as Applied below are honored by the native calculator UI; the remaining recognised keys are stored on the graph document; unrecognised keys are named in a warning |
 | `%settings` | Axis labels/arrows and degree-mode settings listed below | Parsed | **Rendered** for all documented 2D keys |
 | `%note` | `%note id: plain text` | Parsed to a text expression | **Rendered** as plain text in the DSL panel |
 | `%table` | `%table id`, followed by indented `col key=value ...` rows | Parsed to a table expression | **Rendered** as data and paired numeric x/y series |
@@ -396,10 +396,24 @@ are errors rather than silently ignored values.
 
 ### `%options` keys
 
-`lockViewport`, `expressionsCollapsed`, `keypad`, `graphpaper`, `expressions`,
-`settingsMenu`, `zoomButtons`, `border`, `pointsOfInterest`,
-`expressionsTopbar`, `singleVariableSolutions`, `images`, `folders`,
-`administerSecretFolders`, `authorFeatures`.
+Boolean flags. In native mode the recognised keys are parsed and stored on the
+graph document; the keys marked **Applied** also change the calculator UI. The
+remaining recognised-but-unapplied keys are preserved silently. Keys outside
+this list are named in a `W_NATIVE_OPTIONS_UNSUPPORTED` warning.
+
+| Key | Native calculator behaviour |
+|---|---|
+| `keypad` | **Applied** — hides the calculator keypad when `false` |
+| `zoomButtons` | **Applied** — hides the zoom in/out toolbar buttons when `false` |
+| `graphpaper` | **Applied** — toggles the background grid |
+| `border` | **Applied** — toggles the border drawn around the plot |
+| `expressions` | **Applied** — hides the expressions panel when `false` |
+| `settingsMenu` | **Applied** — hides the figure settings panel when `false` |
+| `lockViewport` | **Applied** — disables pan, wheel/pinch zoom, keyboard pan/zoom, and view reset |
+| `pointsOfInterest` | Stored only (no native UI to toggle yet) |
+| `singleVariableSolutions` | Stored only (no native UI to toggle yet) |
+| `expressionsCollapsed` | Stored only (no native collapsed state yet) |
+| `expressionsTopbar`, `images`, `folders`, `administerSecretFolders`, `authorFeatures` | Not supported — named in `W_NATIVE_OPTIONS_UNSUPPORTED` |
 
 ### `%settings` keys
 
@@ -455,8 +469,10 @@ is actually rendered; parsing or metadata preservation alone is not completion.
 1. **Curve styling** — `lineWidth`, `lineStyle`, and `lineOpacity`. Implemented
    in this increment.
 2. **Graph settings and options** — documented axis labels/arrows and
-   degree-mode settings are implemented; calculator UI options remain
-   explicitly unsupported.
+   degree-mode settings are implemented; the calculator UI option keys with a
+   native UI counterpart (`keypad`, `zoomButtons`, `graphpaper`, `border`,
+   `expressions`, `settingsMenu`, `lockViewport`) are applied by the native
+   renderer, and the rest remain stored or warned about.
 3. **Points and labels** — fixed point expressions, `pointStyle`, `pointSize`,
    `pointOpacity`, `showLabel`, `label`, `labelSize`, and `labelOrientation`.
    Implemented in this increment; dependent points and draggable points remain
