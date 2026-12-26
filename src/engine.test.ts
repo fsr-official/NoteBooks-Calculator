@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { sampleExpression, type WasmEngine } from "./engine";
+import { sampleDesmosDsl, sampleExpression, type WasmEngine } from "./engine";
 
 function createEngine(sampleResult = 0) {
   const memory = new WebAssembly.Memory({ initial: 1 });
@@ -68,5 +68,64 @@ describe("Rust expression sampling bridge", () => {
       /preceding visible expression row/,
     );
     expect(engine.sample).toHaveBeenCalledOnce();
+  });
+});
+
+describe("native options passthrough", () => {
+  it("preserves the graph options object emitted by the native compiler", () => {
+    const payload = {
+      ok: true,
+      output: {
+        expressions: [{ id: "line", latex: "y=x", visible: true }],
+        options: {
+          keypad: false,
+          zoomButtons: true,
+          graphpaper: false,
+          border: true,
+          lockViewport: true,
+          expressions: false,
+          settingsMenu: true,
+        },
+      },
+      samples: [],
+      diagnostics: [],
+    };
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    let nextPointer = 64;
+    const engine = {
+      memory,
+      alloc: (byteLength: number) => {
+        const pointer = nextPointer;
+        nextPointer += byteLength;
+        return pointer;
+      },
+      dealloc: vi.fn(),
+      analyze_expression: vi.fn(() => 0),
+      analyze_3d_expression: vi.fn(() => 0),
+      compile_dsl: vi.fn(() => 0),
+      sample_dsl: vi.fn(() => {
+        const bytes = new TextEncoder().encode(JSON.stringify(payload));
+        const pointer = nextPointer;
+        nextPointer += 4 + bytes.length;
+        new DataView(memory.buffer).setUint32(pointer, bytes.length, true);
+        new Uint8Array(memory.buffer, pointer + 4, bytes.length).set(bytes);
+        return pointer;
+      }),
+      sample_surface: vi.fn(() => 0),
+      sample: vi.fn(() => 0),
+    } satisfies WasmEngine;
+
+    const result = sampleDesmosDsl(engine, "y=x", -1, 1, -1, 1, 3);
+
+    if (!result.ok) throw new Error("expected an ok result");
+    expect(result.output.options).toEqual({
+      keypad: false,
+      zoomButtons: true,
+      graphpaper: false,
+      border: true,
+      lockViewport: true,
+      expressions: false,
+      settingsMenu: true,
+    });
   });
 });
