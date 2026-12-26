@@ -31,10 +31,12 @@ jobs:
           node-version: '20'
 
       - name: Install pnpm
-        run: npm install -g pnpm@12.18.0
+        run: |
+          corepack enable
+          corepack prepare pnpm@12.18.0 --activate
 
       - name: Install Node dependencies
-        run: pnpm install --frozen-lockfile --ignore-scripts=false
+        run: pnpm install --frozen-lockfile
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
